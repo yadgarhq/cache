@@ -246,18 +246,27 @@ impl ValkeyConfig {
     }
 }
 
-/// `host:port`, both parts present, the port a number.
+/// `host:port`, both parts present, the port a number. The host holds no
+/// '@', '/', whitespace or scheme, so userinfo (a password) can never be
+/// stored here. The error never echoes the value: a mistaken URL can carry a
+/// password, and the error reaches the boot log.
 fn addr(lookup: Lookup<'_>) -> Result<String, ConfigError> {
     let raw = required(lookup, ADDR)?;
-    let shaped = raw
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+    let shaped = raw.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && !host.contains("://")
+            && !host
+                .chars()
+                .any(|c| c == '@' || c == '/' || c.is_whitespace())
+            && port.parse::<u16>().is_ok()
+    });
     if shaped {
         Ok(raw)
     } else {
         Err(ConfigError::new(
             ADDR,
-            format!("is {raw:?}; it must be host:port"),
+            "must be host:port, with no scheme, userinfo, '/' or whitespace \
+             (the value is not shown: it may hold a password)",
         ))
     }
 }

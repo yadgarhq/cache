@@ -160,6 +160,28 @@ fn addr_is_required_and_shaped() {
 }
 
 #[test]
+fn addr_refuses_urls_and_never_echoes_the_value() {
+    for bad in [
+        "rediss://user:hunter2@valkey:6380",
+        "redis://valkey:6379",
+        "user:hunter2@valkey:6380",
+        ":hunter2@valkey:6380",
+        "valkey/hunter2:6379",
+        "val key:6379",
+        "valkey\t:6379",
+    ] {
+        let err =
+            valkey(&[("YADGAR_VALKEY_ADDR", bad), ("VALKEY_TLS_ENABLED", "0")]).expect_err(bad);
+        assert!(err.contains("YADGAR_VALKEY_ADDR"), "{bad:?}: {err}");
+        assert!(!err.contains("hunter2"), "{bad:?}: {err}");
+        assert!(!err.contains(bad), "{bad:?}: {err}");
+    }
+    // A valid address carries no secret, and Debug shows nothing else.
+    let c = valkey(&[ADDR, ("VALKEY_TLS_ENABLED", "0")]).expect("valid");
+    assert!(!format!("{c:?}").contains('@'));
+}
+
+#[test]
 fn tls_enabled_is_required_and_strict() {
     let err = valkey(&[ADDR]).expect_err("absent");
     assert!(err.contains("VALKEY_TLS_ENABLED"), "{err}");
