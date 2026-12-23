@@ -59,8 +59,10 @@ async fn a_wrong_password_is_an_authentication_fault_and_never_ready() {
         assert!(Instant::now() < deadline, "no warm-up warning");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert!(
-        line.contains("fault=authentication"),
+    // `fault` is the warning's last field.
+    assert_eq!(
+        line.rsplit_once("fault=").map(|(_, value)| value.trim()),
+        Some("authentication"),
         "names an authentication fault, not a timeout: {line}"
     );
     assert!(!line.contains("a-wrong-one"), "the password leaked: {line}");

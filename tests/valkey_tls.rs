@@ -41,6 +41,12 @@ async fn warning(ns: &Namespace) -> String {
     }
 }
 
+/// The value of the warning's `fault` field, its last field.
+fn fault(line: &str) -> &str {
+    line.rsplit_once("fault=")
+        .map_or("", |(_, value)| value.trim())
+}
+
 async fn all_error(cache: &Cache, ns: &Namespace) {
     let keys = support::keys(ns, 3);
     let looked = cache.get_many(&keys, Bound::Timeout).await;
@@ -124,7 +130,7 @@ async fn a_ca_that_did_not_sign_the_server_is_a_tls_fault_never_cleartext() {
     let cache = Cache::new(ns.clone(), support::settings(1_000, 1_024), valkey);
 
     let line = warning(&ns).await;
-    assert!(line.contains("fault=tls"), "names a TLS fault: {line}");
+    assert_eq!(fault(&line), "tls", "names a TLS fault: {line}");
     all_error(&cache, &ns).await;
 }
 
@@ -144,7 +150,7 @@ async fn no_client_leaf_against_required_client_auth_is_refused() {
     );
 
     let line = warning(&ns).await;
-    assert!(line.contains("fault=tls"), "names a TLS fault: {line}");
+    assert_eq!(fault(&line), "tls", "names a TLS fault: {line}");
     all_error(&cache, &ns).await;
 }
 
