@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 
 #[derive(Default)]
 struct State {
-    commands: Mutex<Vec<String>>,
+    commands: Mutex<Vec<Vec<String>>>,
     stalled: AtomicBool,
     accepted: AtomicUsize,
 }
@@ -61,6 +61,15 @@ impl Proxy {
 
     /// The names of every command sent through this proxy so far, upper case.
     pub fn commands(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .map(|mut c| c.swap_remove(0))
+            .collect()
+    }
+
+    /// Every command sent through this proxy so far: the name in upper case,
+    /// then each argument as sent (lossy UTF-8).
+    pub fn calls(&self) -> Vec<Vec<String>> {
         self.state
             .commands
             .lock()
@@ -126,8 +135,8 @@ struct Parser {
 }
 
 impl Parser {
-    /// Adds bytes; returns the name of every command now complete.
-    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+    /// Adds bytes; returns every command now complete, name first.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<String>> {
         self.buf.extend_from_slice(bytes);
         let mut names = Vec::new();
         while let Some((used, name)) = command(&self.buf) {
@@ -148,20 +157,22 @@ fn line(buf: &[u8], at: usize, prefix: u8) -> Option<(usize, usize)> {
     Some((n, end + 2))
 }
 
-/// One complete command at the start of `buf`: its length and its name.
-fn command(buf: &[u8]) -> Option<(usize, String)> {
+/// One complete command at the start of `buf`: its length, and its name
+/// (upper case) followed by its arguments.
+fn command(buf: &[u8]) -> Option<(usize, Vec<String>)> {
     let (count, mut at) = line(buf, 0, b'*')?;
-    let mut name = String::new();
-    for i in 0..count {
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
         let (len, start) = line(buf, at, b'$')?;
         let end = start + len;
         if buf.len() < end + 2 {
             return None;
         }
-        if i == 0 {
-            name = String::from_utf8_lossy(&buf[start..end]).to_uppercase();
-        }
+        parts.push(String::from_utf8_lossy(&buf[start..end]).into_owned());
         at = end + 2;
     }
-    Some((at, name))
+    if let Some(name) = parts.first_mut() {
+        *name = name.to_uppercase();
+    }
+    Some((at, parts))
 }

@@ -16,6 +16,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::config::{CacheSettings, ConfigError, ValkeyConfig};
 use crate::connection::{self, classify, CacheFault, Shared};
 use crate::envelope;
+use crate::epoch::{self, Epoch, EpochToken};
 use crate::key::{Key, Namespace};
 use crate::metrics::{LookupResult, Metrics, Op, WriteResult};
 
@@ -193,7 +194,8 @@ impl Cache {
         let Some(limit) = limit(settings.timeout(), bound) else {
             return skipped(&shared.metrics, keys.len());
         };
-        let answers = match mget(shared, keys, limit).await {
+        let names: Vec<&str> = keys.iter().map(Key::as_str).collect();
+        let answers = match mget(shared, &names, limit).await {
             Ok(values) => values.iter().map(|v| decode(v.as_deref())).collect(),
             Err(fault) => {
                 shared.fault("get", fault);
@@ -215,6 +217,95 @@ impl Cache {
     /// payload over `max_entry_bytes` is not written (the cap is on the
     /// payload, not the envelope). Needs a Tokio runtime.
     pub fn put_many(&self, entries: Vec<(Key, Vec<u8>)>) -> WriteTicket {
+        self.put_entries(None, entries)
+    }
+
+    /// [`Cache::put_many`] for one entry.
+    pub fn put(&self, key: Key, payload: Vec<u8>) -> WriteTicket {
+        self.put_many(vec![(key, payload)])
+    }
+
+    /// One `MGET` of the epoch key and every key, so the epoch and the
+    /// entries are read at one instant, bounded by
+    /// `min(settings.timeout, bound)`. An entry is a `Hit` only when it was
+    /// written at the epoch's current token, and `Stale` when written at
+    /// another; a plain entry is a `Miss`. Returns the token read: pass it
+    /// to [`Cache::put_many_at`] for anything fetched from the source after
+    /// this call.
+    ///
+    /// An absent epoch (never created, evicted, or lost in a restart) makes
+    /// every key a `Miss` and is minted with `SET <epoch key> <fresh token>
+    /// NX GET` inside the same bound; racing minters all return the token
+    /// that won. An epoch that cannot be confirmed (a fault, or a stored
+    /// value that is not a token) makes every key an `Error` and returns no
+    /// token: an entry is never served on an unconfirmed epoch.
+    pub async fn get_many_at_epoch(
+        &self,
+        epoch: &Epoch,
+        keys: &[Key],
+        bound: Bound,
+    ) -> (Vec<Lookup>, Option<EpochToken>) {
+        let (settings, shared) = match &self.mode {
+            Mode::Disabled(metrics) => return (skipped(metrics, keys.len()), None),
+            Mode::Enabled {
+                settings, shared, ..
+            } => (settings, shared),
+        };
+        let Some(limit) = limit(settings.timeout(), bound) else {
+            return (skipped(&shared.metrics, keys.len()), None);
+        };
+        let deadline = Instant::now() + limit;
+        let epoch_key = epoch.key(shared.ns());
+        let mut names = Vec::with_capacity(keys.len() + 1);
+        names.push(epoch_key.as_str());
+        names.extend(keys.iter().map(Key::as_str));
+        let (answers, token) = match mget(shared, &names, limit).await {
+            Ok(values) => epoch::answers(shared, &epoch_key, values, deadline).await,
+            Err(fault) => {
+                shared.fault("get", fault);
+                (vec![Lookup::Error; keys.len()], None)
+            }
+        };
+        count(&shared.metrics, &answers);
+        (answers, token)
+    }
+
+    /// [`Cache::put_many`] at an epoch: each entry stores `token`, which must
+    /// come from a read ([`Cache::get_many_at_epoch`]) made before the source
+    /// was read. If the epoch was bumped since, the entries land and the next
+    /// read sees them as `Stale`; nothing is ever served under a token the
+    /// epoch no longer holds.
+    pub fn put_many_at(&self, token: EpochToken, entries: Vec<(Key, Vec<u8>)>) -> WriteTicket {
+        self.put_entries(Some(token.as_bytes()), entries)
+    }
+
+    /// Moves the epoch to a fresh random token with `SET <epoch key>
+    /// <token>` (no TTL), awaited and bounded by `settings.timeout`. Every
+    /// entry written at an earlier token reads `Stale` from then on, on every
+    /// replica. `Err` is for counting only: the consumer answers its caller
+    /// anyway (tag S10). A disabled cache does nothing and answers `Ok`.
+    pub async fn bump_epoch(&self, epoch: &Epoch) -> Result<(), CacheFault> {
+        let (settings, shared) = match &self.mode {
+            Mode::Disabled(_) => return Ok(()),
+            Mode::Enabled {
+                settings, shared, ..
+            } => (settings, shared),
+        };
+        let result = epoch::bump(shared, &epoch.key(shared.ns()), settings.timeout()).await;
+        shared.metrics.bump(result.is_ok());
+        match result {
+            Ok(()) => shared.reached(),
+            Err(fault) => shared.fault("bump", fault),
+        }
+        result
+    }
+
+    /// The writes of [`Cache::put_many`] and [`Cache::put_many_at`].
+    fn put_entries(
+        &self,
+        epoch: Option<&[u8; envelope::TOKEN_LEN]>,
+        entries: Vec<(Key, Vec<u8>)>,
+    ) -> WriteTicket {
         let (settings, shared) = match &self.mode {
             Mode::Disabled(metrics) => {
                 metrics.writes(WriteResult::Skipped, entries.len());
@@ -234,7 +325,7 @@ impl Cache {
         let fitting: Vec<(Key, Vec<u8>)> = entries
             .into_iter()
             .filter(|(_, payload)| payload.len() <= settings.max_entry_bytes())
-            .map(|(key, payload)| (key, envelope::encode(None, &payload)))
+            .map(|(key, payload)| (key, envelope::encode(epoch, &payload)))
             .collect();
         let outcome = WriteOutcome {
             too_large: total - fitting.len(),
@@ -260,11 +351,6 @@ impl Cache {
             outcome,
             task: Some((task, sent)),
         }
-    }
-
-    /// [`Cache::put_many`] for one entry.
-    pub fn put(&self, key: Key, payload: Vec<u8>) -> WriteTicket {
-        self.put_many(vec![(key, payload)])
     }
 }
 
@@ -299,27 +385,29 @@ fn decode(value: Option<&[u8]>) -> Lookup {
 }
 
 fn count(metrics: &Metrics, answers: &[Lookup]) {
-    let (mut hit, mut miss, mut error) = (0, 0, 0);
+    let (mut hit, mut miss, mut stale, mut error) = (0, 0, 0, 0);
     for answer in answers {
         match answer {
             Lookup::Hit(_) => hit += 1,
+            Lookup::Stale => stale += 1,
             Lookup::Error => error += 1,
-            _ => miss += 1,
+            Lookup::Miss | Lookup::Skipped => miss += 1,
         }
     }
     metrics.lookups(LookupResult::Hit, hit);
     metrics.lookups(LookupResult::Miss, miss);
+    metrics.lookups(LookupResult::Stale, stale);
     metrics.lookups(LookupResult::Error, error);
 }
 
-type Values = Vec<Option<Vec<u8>>>;
+pub(crate) type Values = Vec<Option<Vec<u8>>>;
 
 /// One `MGET`, inside an outer timeout of `limit`.
-async fn mget(shared: &Shared, keys: &[Key], limit: Duration) -> Result<Values, CacheFault> {
+async fn mget(shared: &Shared, keys: &[&str], limit: Duration) -> Result<Values, CacheFault> {
     let mut conn = shared.conn().ok_or(CacheFault::NotConnected)?;
     let mut cmd = redis::cmd("MGET");
     for key in keys {
-        cmd.arg(key.as_str());
+        cmd.arg(*key);
     }
     let start = Instant::now();
     let reply = tokio::time::timeout(limit, cmd.query_async::<Values>(&mut conn)).await;

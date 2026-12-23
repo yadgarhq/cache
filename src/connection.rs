@@ -57,6 +57,10 @@ pub enum CacheFault {
     /// reason to dial in cleartext.
     #[error("tls")]
     Tls,
+    /// The operating system's random source failed, so no epoch token could
+    /// be made. Nothing was sent.
+    #[error("random source")]
+    Random,
 }
 
 /// The estate Valkey's fixed TLS listener (B-V2, ADR-0852), as gateway's
@@ -153,6 +157,11 @@ impl Shared {
             response_timeout: timeout.mul_f64(2.0 / 3.0), // ADR-0569-EXCEPTION(CC): a fraction of the caller's own budget, not a tuning knob.
             last_warning: Mutex::new(None),
         }
+    }
+
+    /// The namespace this state belongs to.
+    pub(crate) fn ns(&self) -> &str {
+        &self.ns
     }
 
     /// The connection, once the warm-up has made it.

@@ -10,6 +10,7 @@ use std::time::Duration;
 pub(crate) enum LookupResult {
     Hit,
     Miss,
+    Stale,
     Error,
     Skipped,
 }
@@ -19,6 +20,7 @@ impl LookupResult {
         match self {
             Self::Hit => "hit",
             Self::Miss => "miss",
+            Self::Stale => "stale",
             Self::Error => "error",
             Self::Skipped => "skipped",
         }
@@ -45,11 +47,16 @@ impl WriteResult {
     }
 }
 
-/// The operation a `call_seconds` sample times.
+/// The operation a `call_seconds` sample times: one sample per Valkey
+/// command sent. An `MGET` is `get` (with or without the epoch key), a
+/// pipelined write is `put`, the `SET NX GET` that mints a missing epoch is
+/// `epoch`, and the `SET` of a bump is `bump`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     Get,
     Put,
+    Epoch,
+    Bump,
 }
 
 impl Op {
@@ -57,6 +64,8 @@ impl Op {
         match self {
             Self::Get => "get",
             Self::Put => "put",
+            Self::Epoch => "epoch",
+            Self::Bump => "bump",
         }
     }
 }
@@ -68,6 +77,8 @@ pub(crate) struct Metrics {
     writes: String,
     call_seconds: String,
     connected: String,
+    epoch_bumps: String,
+    epoch_bump_failures: String,
 }
 
 impl Metrics {
@@ -78,6 +89,8 @@ impl Metrics {
             writes: name("writes_total"),
             call_seconds: name("call_seconds"),
             connected: name("connected"),
+            epoch_bumps: name("epoch_bumps_total"),
+            epoch_bump_failures: name("epoch_bump_failures_total"),
         }
     }
 
@@ -103,5 +116,16 @@ impl Metrics {
     /// 1 after a call reached Valkey, 0 after a fault.
     pub(crate) fn connected(&self, up: bool) {
         metrics::gauge!(self.connected.clone()).set(if up { 1.0 } else { 0.0 });
+    }
+
+    /// One bump: a success counts `epoch_bumps_total`, a failure
+    /// `epoch_bump_failures_total`.
+    pub(crate) fn bump(&self, ok: bool) {
+        let name = if ok {
+            &self.epoch_bumps
+        } else {
+            &self.epoch_bump_failures
+        };
+        metrics::counter!(name.clone()).increment(1);
     }
 }

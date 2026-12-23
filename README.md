@@ -18,7 +18,41 @@ the client (stages C2 and C3): `Cache::get_many` (one `MGET`, bounded by
 `min(<P>_CACHE_TIMEOUT_MS, the caller's bound)`), `Cache::put_many` (one
 pipelined `SET ... PX <ttl>` on a spawned task), `Cache::disabled`,
 `Cache::from_env`, and the `yadgar_<ns>_cache_*` metrics. A fault is a miss
-or a dropped write, never an error to the caller. Epochs arrive in C4.
+or a dropped write, never an error to the caller. Epochs (stage C4) are
+described below.
+
+## Epochs
+
+An epoch (`Epoch::new("vocab")`) is the Valkey key `yc1:<ns>:epoch:<name>`.
+Its value is a random 16-byte token, never a counter (ADR-1800, ADR-1811).
+
+- `Cache::get_many_at_epoch` sends one `MGET` of the epoch key and every
+  entry key. An entry is `Hit` only when it was written at the current
+  token, and `Stale` when it was written at another token. A plain entry is
+  `Miss`. The call returns the token it read.
+- An absent epoch (never made, evicted under `allkeys-lru`, or lost in a
+  Valkey restart) makes every key `Miss`. The same call then sends
+  `SET <epoch key> <fresh token> NX GET`. Racing replicas all get the token
+  that won. A fresh token matches no entry ever written, so an eviction
+  never makes an old entry valid again.
+- An epoch that cannot be confirmed (a fault, or a stored value that is not
+  16 bytes) makes every key `Error` and returns no token. A read never
+  overwrites such a value.
+- `Cache::put_many_at(token, entries)` writes each entry with the token.
+  Pass the token of the read made before you read the source. If a bump
+  came in between, the entries land and read as `Stale`.
+- `Cache::bump_epoch` sends `SET <epoch key> <fresh token>` with no TTL. It
+  waits for the reply, bounded by `<P>_CACHE_TIMEOUT_MS`. `Err` is for
+  counting only. After a failed bump, old entries stay valid for at most the
+  TTL plus the timeout.
+
+A plain `get_many` never serves an epoch entry, and `get_many_at_epoch`
+never serves a plain entry.
+
+Metrics: `lookups_total{result="stale"}`, `epoch_bumps_total` and
+`epoch_bump_failures_total`. `call_seconds` takes one sample per Valkey
+command: an `MGET` is `op="get"` (with or without the epoch key), the mint
+is `op="epoch"`, and the bump is `op="bump"`.
 
 ## The Valkey hop
 

@@ -159,6 +159,15 @@ impl Recorded {
             .map_or(0, |e| e.0)
     }
 
+    /// The running total of a counter, summed over every label set.
+    pub fn counter_total(&self, name: &str) -> u64 {
+        self.fold()
+            .iter()
+            .filter(|((n, _), _)| n == name)
+            .map(|(_, e)| e.0)
+            .sum()
+    }
+
     /// The number of samples a histogram with one label has taken.
     pub fn samples(&self, name: &str, label: &str, value: &str) -> usize {
         let labels = vec![(label.to_owned(), value.to_owned())];
@@ -166,4 +175,22 @@ impl Recorded {
             .get(&(name.to_owned(), labels))
             .map_or(0, |e| e.1)
     }
+}
+
+/// An epoch of `name` in a fresh state: its key, `yc1:<ns>:epoch:<name>`, is
+/// deleted, because an epoch key carries no TTL and would outlive a run.
+pub async fn absent_epoch(ns: &Namespace, name: &str) -> (yadgar_cache::Epoch, String) {
+    let epoch = yadgar_cache::Epoch::new(name).expect("test epoch");
+    let key = format!("yc1:{}:epoch:{name}", ns.as_str());
+    let _: () = redis::AsyncCommands::del(&mut raw().await, &key)
+        .await
+        .expect("DEL the epoch key");
+    (epoch, key)
+}
+
+/// The raw bytes a key holds, or `None`.
+pub async fn raw_get(key: &str) -> Option<Vec<u8>> {
+    redis::AsyncCommands::get(&mut raw().await, key)
+        .await
+        .expect("GET")
 }

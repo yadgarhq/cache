@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 /// The prefix of every key this library writes. The `1` versions the key
 /// construction below.
-const KEY_PREFIX: &str = "yc1";
+pub(crate) const KEY_PREFIX: &str = "yc1";
 
 /// Names have at most this many characters.
 const MAX_NAME_LEN: usize = 32;
@@ -22,7 +22,7 @@ pub struct NameError {
 }
 
 /// Checks `[a-z][<rest>]{0,31}`, where `rest` says which later bytes pass.
-fn check_name(
+pub(crate) fn check_name(
     what: &'static str,
     rule: &'static str,
     value: &str,
