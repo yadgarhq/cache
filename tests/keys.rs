@@ -24,7 +24,16 @@ fn namespace_accepts_lowercase_alphanumerics() {
 #[test]
 fn namespace_refuses_and_names_the_rule() {
     let too_long = "a".repeat(33);
-    for bad in ["", "Tag", "tag-db", "9tag", "tag_db", too_long.as_str()] {
+    for bad in [
+        "",
+        "Tag",
+        "tag-db",
+        "9tag",
+        "tag_db",
+        "tagé",
+        "été",
+        too_long.as_str(),
+    ] {
         let err = Namespace::new(bad).expect_err(bad).to_string();
         assert!(err.contains(NAMESPACE_RULE), "{bad:?}: {err}");
     }

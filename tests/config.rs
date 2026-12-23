@@ -79,6 +79,7 @@ fn ranges_are_enforced_and_named() {
         );
     }
     for (name, value) in [
+        ("LLM_CACHE_TTL_SECONDS", "1"),
         ("LLM_CACHE_TTL_SECONDS", "2592000"),
         ("LLM_CACHE_MAX_ENTRY_BYTES", "64"),
         ("LLM_CACHE_MAX_ENTRY_BYTES", "1048576"),
@@ -96,7 +97,7 @@ fn non_integers_are_named() {
         "LLM_CACHE_MAX_ENTRY_BYTES",
         "LLM_CACHE_TIMEOUT_MS",
     ] {
-        for bad in ["", "ten", "-1", "1.5"] {
+        for bad in ["", "ten", "-1", "1.5", "+25", " 25"] {
             let err = settings_with(name, Some(bad)).expect_err(bad);
             assert!(err.contains(name), "{name}={bad:?}: {err}");
         }
@@ -152,6 +153,8 @@ fn addr_is_required_and_shaped() {
         "valkey:",
         "valkey:port",
         "valkey:70000",
+        "valkey:+6379",
+        "valkey:-1",
     ] {
         let err =
             valkey(&[("YADGAR_VALKEY_ADDR", bad), ("VALKEY_TLS_ENABLED", "0")]).expect_err(bad);
@@ -293,12 +296,15 @@ fn empty_password_variable_means_no_password() {
 }
 
 #[test]
-fn password_trims_one_trailing_line_ending() {
+fn password_trims_trailing_line_endings_as_gateway() {
     for (name, content, want) in [
         ("password-crlf", &b"s3cret\r\n"[..], "s3cret"),
         ("password-lf", &b"s3cret\n"[..], "s3cret"),
         ("password-bare", &b"s3cret"[..], "s3cret"),
-        ("password-two-lf", &b"s3cret\n\n"[..], "s3cret\n"),
+        ("password-two-lf", &b"s3cret\n\n"[..], "s3cret"),
+        ("password-cr", &b"s3cret\r"[..], "s3cret"),
+        ("password-crlf-crlf", &b"s3cret\r\n\r\n"[..], "s3cret"),
+        ("password-inner", &b"s3c\nret\n"[..], "s3c\nret"),
         ("password-specials", &b"p@ss/w#rd\n"[..], "p@ss/w#rd"),
     ] {
         let path = scratch(name, content);
@@ -352,4 +358,46 @@ fn tls_off_ignores_tls_files() {
     .expect("valid");
     assert!(c.tls().is_none());
     assert!(c.watched_files().is_empty());
+}
+
+#[test]
+fn tls_values_are_trimmed_as_gateway() {
+    let c = valkey(&[
+        ADDR,
+        ("VALKEY_TLS_ENABLED", " 1\n"),
+        ("VALKEY_TLS_CA_FILE", " /tls/ca.crt "),
+        ("VALKEY_TLS_CLIENT_CERT_FILE", "/tls/tls.crt\n"),
+        ("VALKEY_TLS_CLIENT_KEY_FILE", "\t/tls/tls.key"),
+        ("VALKEY_TLS_DOMAIN", "  "),
+    ])
+    .expect("valid after trimming");
+    let tls = c.tls().expect("tls on");
+    assert_eq!(tls.ca(), Path::new("/tls/ca.crt"));
+    assert_eq!(tls.client_certificate(), Some(Path::new("/tls/tls.crt")));
+    assert_eq!(tls.client_key(), Some(Path::new("/tls/tls.key")));
+
+    // Whitespace only is unset: the CA is then missing, by name.
+    let err = valkey(&[
+        ADDR,
+        ("VALKEY_TLS_ENABLED", "1"),
+        ("VALKEY_TLS_CA_FILE", "  "),
+    ])
+    .expect_err("blank CA");
+    assert!(err.contains("VALKEY_TLS_CA_FILE"), "{err}");
+    let err = valkey(&[ADDR, ("VALKEY_TLS_ENABLED", " ")]).expect_err("blank switch");
+    assert!(err.contains("VALKEY_TLS_ENABLED"), "{err}");
+}
+
+#[test]
+fn empty_tls_domain_is_unset() {
+    for value in ["", " "] {
+        let c = valkey(&[
+            ADDR,
+            ("VALKEY_TLS_ENABLED", "1"),
+            ("VALKEY_TLS_CA_FILE", "/ca.pem"),
+            ("VALKEY_TLS_DOMAIN", value),
+        ])
+        .expect(value);
+        assert!(c.tls().is_some());
+    }
 }

@@ -46,9 +46,21 @@ fn optional(lookup: Lookup<'_>, name: &str) -> Option<String> {
     lookup(name).filter(|v| !v.is_empty())
 }
 
+/// A `VALKEY_TLS_*` value, trimmed of whitespace and set only when not
+/// empty, as gateway's `UpstreamTls::from_lookup` reads the same variables.
+fn tls_var(lookup: Lookup<'_>, name: &str) -> Option<String> {
+    lookup(name)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
 /// Exactly `"1"` or `"0"` (ADR-0845's shape).
 fn switch(lookup: Lookup<'_>, name: &str) -> Result<bool, ConfigError> {
-    match required(lookup, name)?.as_str() {
+    parse_switch(name, required(lookup, name)?)
+}
+
+fn parse_switch(name: &str, raw: String) -> Result<bool, ConfigError> {
+    match raw.as_str() {
         "1" => Ok(true),
         "0" => Ok(false),
         other => Err(ConfigError::new(
@@ -56,6 +68,11 @@ fn switch(lookup: Lookup<'_>, name: &str) -> Result<bool, ConfigError> {
             format!("is {other:?}; only \"1\" and \"0\" parse"),
         )),
     }
+}
+
+/// Only ASCII digits: `str::parse` alone also takes a leading `+`.
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn ranged(lookup: Lookup<'_>, name: &str, min: u64, max: u64) -> Result<u64, ConfigError> {
@@ -66,6 +83,9 @@ fn ranged(lookup: Lookup<'_>, name: &str, min: u64, max: u64) -> Result<u64, Con
             format!("is {raw:?}; it must be an integer {min} to {max}"),
         )
     };
+    if !all_digits(&raw) {
+        return Err(out_of_range());
+    }
     let value: u64 = raw.parse().map_err(|_| out_of_range())?;
     if (min..=max).contains(&value) {
         Ok(value)
@@ -190,7 +210,7 @@ impl ValkeyConfig {
     /// Reads `YADGAR_VALKEY_ADDR`, `YADGAR_VALKEY_PASSWORD_FILE` and the
     /// `VALKEY_TLS_*` variables, and reads the password file once.
     pub fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        if optional(lookup, TLS_DOMAIN).is_some() {
+        if tls_var(lookup, TLS_DOMAIN).is_some() {
             return Err(ConfigError::new(
                 TLS_DOMAIN,
                 "is set, and the cache hop cannot honour it: the `redis` crate verifies \
@@ -198,7 +218,13 @@ impl ValkeyConfig {
             ));
         }
         let addr = addr(lookup)?;
-        let tls = if switch(lookup, TLS_ENABLED)? {
+        let enabled = tls_var(lookup, TLS_ENABLED).ok_or_else(|| {
+            ConfigError::new(
+                TLS_ENABLED,
+                "is not set, and it has no default (ADR-0569, ADR-0845)",
+            )
+        })?;
+        let tls = if parse_switch(TLS_ENABLED, enabled)? {
             Some(tls_files(lookup)?)
         } else {
             None
@@ -247,17 +273,17 @@ impl ValkeyConfig {
 }
 
 /// `host:port`, both parts present, the port a number. The host holds no
-/// '@', '/', whitespace or scheme, so userinfo (a password) can never be
+/// '@', '/' (so no scheme) or whitespace, so userinfo (a password) can never be
 /// stored here. The error never echoes the value: a mistaken URL can carry a
 /// password, and the error reaches the boot log.
 fn addr(lookup: Lookup<'_>) -> Result<String, ConfigError> {
     let raw = required(lookup, ADDR)?;
     let shaped = raw.rsplit_once(':').is_some_and(|(host, port)| {
         !host.is_empty()
-            && !host.contains("://")
             && !host
                 .chars()
                 .any(|c| c == '@' || c == '/' || c.is_whitespace())
+            && all_digits(port)
             && port.parse::<u16>().is_ok()
     });
     if shaped {
@@ -272,14 +298,14 @@ fn addr(lookup: Lookup<'_>) -> Result<String, ConfigError> {
 }
 
 fn tls_files(lookup: Lookup<'_>) -> Result<TlsFiles, ConfigError> {
-    let ca = optional(lookup, TLS_CA_FILE).ok_or_else(|| {
+    let ca = tls_var(lookup, TLS_CA_FILE).ok_or_else(|| {
         ConfigError::new(
             TLS_CA_FILE,
             format!("is not set, and {TLS_ENABLED} is \"1\""),
         )
     })?;
-    let cert = optional(lookup, TLS_CLIENT_CERT_FILE);
-    let key = optional(lookup, TLS_CLIENT_KEY_FILE);
+    let cert = tls_var(lookup, TLS_CLIENT_CERT_FILE);
+    let key = tls_var(lookup, TLS_CLIENT_KEY_FILE);
     let both_or_neither = |missing: &str, present: &str| {
         ConfigError::new(
             missing,
@@ -298,18 +324,17 @@ fn tls_files(lookup: Lookup<'_>) -> Result<TlsFiles, ConfigError> {
     })
 }
 
-/// Reads the password file and trims one trailing `\n` or `\r\n`. Errors name
-/// the variable and the path, never the content.
+/// Reads the password file and trims every trailing `\n` and `\r`, exactly as
+/// gateway does (`src/boot/config.rs`): both read the same `valkey-password`
+/// Secret, so a different rule is a silent WRONGPASS. Errors name the
+/// variable and the path, never the content.
 fn read_password(path: PathBuf) -> Result<(PathBuf, Password), ConfigError> {
     let shown = path.display().to_string();
     let refuse = |why: &str| ConfigError::new(PASSWORD_FILE, format!("names {shown}, which {why}"));
     let bytes =
         std::fs::read(&path).map_err(|e| refuse(&format!("cannot be read: {}", e.kind())))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("is not UTF-8"))?;
-    let trimmed = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
+    let trimmed = text.trim_end_matches(['\n', '\r']);
     if trimmed.is_empty() {
         return Err(refuse("is empty. A blank password is refused"));
     }
