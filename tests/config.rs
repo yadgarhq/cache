@@ -519,5 +519,23 @@ fn the_material_checks_are_public_over_plain_paths() {
         Some(p.ca_bytes().as_slice())
     );
     let client = certificates.client_tls.expect("the leaf");
+    assert_eq!(client.client_cert, std::fs::read(&p.cert).expect("cert"));
     assert_eq!(client.client_key, std::fs::read(&p.key).expect("key"));
+}
+
+#[test]
+fn a_key_that_does_not_belong_to_the_certificate_refuses_the_boot_naming_both() {
+    // Two leaves of one authority: each half is valid PEM on its own.
+    let (_, other_key) = support::tls::Authority::new("config other").client_leaf();
+    let other = scratch("c3-other-key.pem", other_key.as_bytes());
+    let other = other.to_str().expect("utf-8 path");
+    let err = tls_with(&pem().ca, Some((&pem().cert, other))).expect_err("mismatched pair");
+    assert!(err.starts_with("VALKEY_TLS_CLIENT_KEY_FILE"), "{err}");
+    assert!(err.contains("VALKEY_TLS_CLIENT_CERT_FILE"), "{err}");
+    assert!(
+        !err.contains("BEGIN"),
+        "no file content in the error: {err}"
+    );
+    let pair = Some((Path::new(&pem().cert), Path::new(other)));
+    assert!(yadgar_cache::tls::check(Path::new(&pem().ca), pair).is_err());
 }

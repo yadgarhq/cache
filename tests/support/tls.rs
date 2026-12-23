@@ -63,7 +63,7 @@ fn unique(label: &str) -> String {
 
 /// A loopback address no other case of any run is likely to hold: never
 /// 127.0.0.x, where a developer's own services listen.
-fn loopback() -> Ipv4Addr {
+pub fn loopback() -> Ipv4Addr {
     let seed = u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (nanos() as u64)
         ^ u64::from(SEQUENCE.fetch_add(1, Ordering::Relaxed)).wrapping_mul(0x0100_0193);
@@ -91,7 +91,7 @@ impl Authority {
         self.issuer.pem()
     }
 
-    /// The server leaf, naming the one address the client dials.
+    /// A server leaf whose only name is `ip`.
     fn server_leaf(&self, ip: Ipv4Addr) -> (String, String) {
         let key = KeyPair::generate().expect("a key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
@@ -152,11 +152,18 @@ pub struct Case {
 }
 
 impl Case {
+    /// The server leaf names the address the client dials.
     pub fn new() -> Self {
+        Self::with_server_name(None)
+    }
+
+    /// The server leaf names `name` instead of the dialled address, when
+    /// given: the hostname-verification case.
+    pub fn with_server_name(name: Option<Ipv4Addr>) -> Self {
         let authority = Authority::new("cache test authority");
         let ip = loopback();
         let dir = Dir::new();
-        let (server, server_key) = authority.server_leaf(ip);
+        let (server, server_key) = authority.server_leaf(name.unwrap_or(ip));
         dir.write("server.pem", server.as_bytes());
         dir.write("server-key.pem", server_key.as_bytes());
         let ca = dir.write("ca.pem", authority.pem().as_bytes());
@@ -229,6 +236,8 @@ impl Server {
             "create",
             "--name",
             &name,
+            "--label",
+            "cache-c3-test",
             "-p",
             &publish,
             IMAGE,

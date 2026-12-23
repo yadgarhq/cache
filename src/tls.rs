@@ -46,17 +46,7 @@ pub fn certificates(
     ca: &Path,
     pair: Option<(&Path, &Path)>,
 ) -> std::io::Result<redis::TlsCertificates> {
-    let client_tls = match pair {
-        Some((certificate, key)) => Some(redis::ClientTlsConfig {
-            client_cert: std::fs::read(certificate)?,
-            client_key: std::fs::read(key)?,
-        }),
-        None => None,
-    };
-    Ok(redis::TlsCertificates {
-        client_tls,
-        root_cert: Some(std::fs::read(ca)?),
-    })
+    Material::read_with(ca, pair, |path, _| std::fs::read(path)).map(|m| m.certificates())
 }
 
 /// The checked bytes, read once. `Debug` shows sizes only: the key is a
@@ -77,10 +67,29 @@ impl fmt::Debug for Material {
 }
 
 impl Material {
-    /// Reads and checks every file once. See [`check`].
+    /// THE ONE BYTE READ, shared by [`certificates`] (plain I/O errors) and
+    /// [`Material::read`] (errors naming the variable). `read` gets each path
+    /// and the variable that names it.
+    fn read_with<E>(
+        ca: &Path,
+        pair: Option<(&Path, &Path)>,
+        read: impl Fn(&Path, &str) -> Result<Vec<u8>, E>,
+    ) -> Result<Self, E> {
+        let ca = read(ca, CA_FILE)?;
+        let client = match pair {
+            Some((certificate, key)) => Some((
+                read(certificate, CLIENT_CERT_FILE)?,
+                read(key, CLIENT_KEY_FILE)?,
+            )),
+            None => None,
+        };
+        Ok(Self { ca, client })
+    }
+
+    /// Reads every file once and checks it. See [`check`].
     pub(crate) fn read(ca: &Path, pair: Option<(&Path, &Path)>) -> Result<Self, ConfigError> {
-        let ca_bytes = read(ca, CA_FILE)?;
-        if certificates_in(&ca_bytes, ca, CA_FILE)? == 0 {
+        let material = Self::read_with(ca, pair, read)?;
+        if certificates_in(&material.ca, ca, CA_FILE)?.is_empty() {
             return Err(refuse(
                 CA_FILE,
                 ca,
@@ -89,33 +98,11 @@ impl Material {
                  holding the authority that signed the cache's certificate",
             ));
         }
-        let client = match pair {
-            Some((certificate, key)) => {
-                let cert_bytes = read(certificate, CLIENT_CERT_FILE)?;
-                if certificates_in(&cert_bytes, certificate, CLIENT_CERT_FILE)? == 0 {
-                    return Err(refuse(
-                        CLIENT_CERT_FILE,
-                        certificate,
-                        "holds no PEM certificate, so there is no identity to present to \
-                         the cache",
-                    ));
-                }
-                let key_bytes = read(key, CLIENT_KEY_FILE)?;
-                PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
-                    refuse(
-                        CLIENT_KEY_FILE,
-                        key,
-                        &format!("holds no PEM private key: {e}"),
-                    )
-                })?;
-                Some((cert_bytes, key_bytes))
-            }
-            None => None,
-        };
-        Ok(Self {
-            ca: ca_bytes,
-            client,
-        })
+        if let (Some((certificate, key)), Some((cert_bytes, key_bytes))) = (pair, &material.client)
+        {
+            check_leaf(certificate, cert_bytes, key, key_bytes)?;
+        }
+        Ok(material)
     }
 
     /// The bytes as `redis` takes them.
@@ -130,6 +117,53 @@ impl Material {
                 }),
             root_cert: Some(self.ca.clone()),
         }
+    }
+}
+
+/// The client leaf: a PEM certificate, a PEM private key, and a key that
+/// belongs to the certificate. A mismatched pair passes every PEM check and
+/// then fails each handshake, so it is refused here, naming both variables.
+fn check_leaf(
+    certificate: &Path,
+    cert_bytes: &[u8],
+    key: &Path,
+    key_bytes: &[u8],
+) -> Result<(), ConfigError> {
+    let chain = certificates_in(cert_bytes, certificate, CLIENT_CERT_FILE)?;
+    if chain.is_empty() {
+        return Err(refuse(
+            CLIENT_CERT_FILE,
+            certificate,
+            "holds no PEM certificate, so there is no identity to present to the cache",
+        ));
+    }
+    let private = PrivateKeyDer::from_pem_slice(key_bytes).map_err(|e| {
+        refuse(
+            CLIENT_KEY_FILE,
+            key,
+            &format!("holds no PEM private key: {e}"),
+        )
+    })?;
+    let signing = rustls::crypto::ring::sign::any_supported_type(&private).map_err(|e| {
+        refuse(
+            CLIENT_KEY_FILE,
+            key,
+            &format!("holds a private key this library cannot use: {e}"),
+        )
+    })?;
+    match rustls::sign::CertifiedKey::new(chain, signing).keys_match() {
+        // `Unknown`: the key type cannot report its public half; rustls's own
+        // `CertifiedKey::from_der` accepts that too.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(()),
+        Err(e) => Err(ConfigError::new(
+            CLIENT_KEY_FILE,
+            format!(
+                "names {}, a key that does not belong to the certificate \
+                 {CLIENT_CERT_FILE} names ({}): {e}. Point both at one leaf",
+                key.display(),
+                certificate.display()
+            ),
+        )),
     }
 }
 
@@ -151,9 +185,12 @@ fn read(path: &Path, variable: &str) -> Result<Vec<u8>, ConfigError> {
     })
 }
 
-fn certificates_in(bytes: &[u8], path: &Path, variable: &str) -> Result<usize, ConfigError> {
+fn certificates_in(
+    bytes: &[u8],
+    path: &Path,
+    variable: &str,
+) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
     CertificateDer::pem_slice_iter(bytes)
         .collect::<Result<Vec<_>, _>>()
-        .map(|certificates| certificates.len())
         .map_err(|e| refuse(variable, path, &format!("is not valid PEM: {e}")))
 }

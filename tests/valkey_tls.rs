@@ -135,6 +135,32 @@ async fn a_ca_that_did_not_sign_the_server_is_a_tls_fault_never_cleartext() {
 }
 
 #[tokio::test]
+async fn a_server_certificate_naming_another_address_is_a_tls_fault() {
+    captured();
+    // Signed by the trusted authority, but for a different 127.x address
+    // than the one dialled: only hostname verification refuses it.
+    let mut other = support::tls::loopback();
+    let case = loop {
+        let case = Case::with_server_name(Some(other));
+        if case.ip != other {
+            break case;
+        }
+        other = support::tls::loopback();
+    };
+    let _server = case.start(None);
+    let ns = support::ns("tlswrongname");
+    let cache = Cache::new(
+        ns.clone(),
+        support::settings(1_000, 1_024),
+        hop(&case.vars(&[])).expect("the hop parses"),
+    );
+
+    let line = warning(&ns).await;
+    assert_eq!(fault(&line), "tls", "names a TLS fault: {line}");
+    all_error(&cache, &ns).await;
+}
+
+#[tokio::test]
 async fn no_client_leaf_against_required_client_auth_is_refused() {
     captured();
     let case = Case::new();

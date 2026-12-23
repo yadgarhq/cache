@@ -68,13 +68,16 @@ const TLS_PORT: u16 = 6380; // ADR-0569-EXCEPTION(CC): the estate Valkey's fixed
 /// password fails the handshake, which `redis` also reports as a failed
 /// connection (gateway `src/limit/script.rs`, `classify`). TLS before I/O:
 /// `tokio-rustls` reports a handshake failure as an `io::Error` wrapping a
-/// `rustls::Error`.
+/// `rustls::Error`. `InvalidClientConfig` is TLS too: `redis` reports a leaf
+/// `rustls` will not take that way, when the client config is built.
 pub(crate) fn classify(e: &redis::RedisError) -> CacheFault {
     if e.kind() == redis::ErrorKind::AuthenticationFailed
         || matches!(e.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM"))
     {
         CacheFault::Authentication
-    } else if std::error::Error::source(e).is_some_and(holds_tls_error) {
+    } else if e.kind() == redis::ErrorKind::InvalidClientConfig
+        || std::error::Error::source(e).is_some_and(holds_tls_error)
+    {
         CacheFault::Tls
     } else if e.is_connection_refusal() {
         CacheFault::Refused
@@ -243,8 +246,8 @@ fn client(valkey: &ValkeyConfig) -> Result<redis::Client, CacheFault> {
     };
     match valkey.tls() {
         None => redis::Client::open(info),
-        // The crypto provider is the process default, which `rustls` installs
-        // from its one enabled provider feature, `ring` (Cargo.toml).
+        // The crypto provider is the process default; `Cache::new` installs
+        // `ring` before this runs, unless the consumer installed one first.
         Some(tls) => redis::Client::build_with_tls(info, tls.material().certificates()),
     }
     .map_err(|e| classify(&e))
@@ -270,7 +273,27 @@ pub(crate) async fn warm(shared: Weak<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{retry_after, CacheFault, REFUSED_RETRY, RETRY};
+    use super::{classify, retry_after, CacheFault, REFUSED_RETRY, RETRY};
+
+    #[test]
+    fn an_invalid_client_config_is_a_tls_fault() {
+        let e = redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "Unable to build client with TLS parameters provided.",
+        ));
+        assert_eq!(classify(&e), CacheFault::Tls);
+    }
+
+    #[test]
+    fn a_rustls_error_inside_an_io_error_is_a_tls_fault() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert_eq!(classify(&redis::RedisError::from(io)), CacheFault::Tls);
+        let plain = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone");
+        assert_eq!(classify(&redis::RedisError::from(plain)), CacheFault::Io);
+    }
 
     #[test]
     fn a_refused_credential_backs_off_longer_than_an_outage() {

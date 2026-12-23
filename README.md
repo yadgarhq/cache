@@ -28,7 +28,8 @@ ADR-0852). With `VALKEY_TLS_ENABLED="1"` the client dials
 `VALKEY_TLS_CA_FILE`, presents the `VALKEY_TLS_CLIENT_CERT_FILE` /
 `VALKEY_TLS_CLIENT_KEY_FILE` leaf, and never falls back to cleartext. A CA
 file with no PEM certificate, an unreadable file, a client pair that is not
-both-or-neither, or `VALKEY_TLS_DOMAIN` refuses the boot by name. A handshake
+both-or-neither, a client key that does not belong to the client
+certificate, or `VALKEY_TLS_DOMAIN` refuses the boot by name. A handshake
 failure at run time is a fault (`CacheFault::Tls`): a miss, never an error.
 AUTH comes from `YADGAR_VALKEY_PASSWORD_FILE`, never from the URL.
 
