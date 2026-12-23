@@ -189,20 +189,23 @@ async fn an_epoch_that_is_not_sixteen_bytes_serves_nothing() {
     let cache = cache("epochbad", &support::valkey(), 1_000);
     cache.ready().await;
     let k1 = support::key(&ns);
-    let _: () = redis::AsyncCommands::set(&mut support::raw().await, &epoch_key, b"1".as_slice())
-        .await
-        .expect("SET");
+    // 1 byte, and 17 bytes: a 16-byte prefix is not a token either.
+    for bad in [b"1".to_vec(), vec![7u8; 17]] {
+        let _: () = redis::AsyncCommands::set(&mut support::raw().await, &epoch_key, &bad)
+            .await
+            .expect("SET");
 
-    let (got, token) = cache
-        .get_many_at_epoch(&vocab, std::slice::from_ref(&k1), Bound::Timeout)
-        .await;
-    assert_eq!(got, vec![Lookup::Error]);
-    assert_eq!(token, None);
-    assert_eq!(
-        support::raw_get(&epoch_key).await.as_deref(),
-        Some(b"1".as_slice()),
-        "an unreadable epoch is not overwritten by a read"
-    );
+        let (got, token) = cache
+            .get_many_at_epoch(&vocab, std::slice::from_ref(&k1), Bound::Timeout)
+            .await;
+        assert_eq!(got, vec![Lookup::Error], "{} bytes", bad.len());
+        assert_eq!(token, None, "{} bytes", bad.len());
+        assert_eq!(
+            support::raw_get(&epoch_key).await,
+            Some(bad.clone()),
+            "an unreadable epoch is not overwritten by a read"
+        );
+    }
 }
 
 #[tokio::test]
@@ -318,4 +321,65 @@ async fn stale_and_the_epoch_ops_are_counted() {
     assert_eq!(recorded.samples(calls, "op", "epoch"), 1, "the one mint");
     assert_eq!(recorded.samples(calls, "op", "bump"), 1);
     assert_eq!(recorded.samples(calls, "op", "put"), 1);
+}
+
+#[tokio::test]
+async fn every_bump_makes_the_last_token_stale() {
+    let ns = support::ns("epochdouble");
+    let (vocab, _) = support::absent_epoch(&ns, "vocab").await;
+    let cache = cache("epochdouble", &support::valkey(), 1_000);
+    cache.ready().await;
+    let k1 = support::key(&ns);
+    let one = std::slice::from_ref(&k1);
+
+    let (_, mut t) = cache.get_many_at_epoch(&vocab, one, Bound::Timeout).await;
+    for round in 0..20u8 {
+        let read = t.expect("token");
+        cache.bump_epoch(&vocab).await.expect("bump");
+        let (got, now) = cache.get_many_at_epoch(&vocab, one, Bound::Timeout).await;
+        let now = now.expect("token");
+        assert_ne!(now, read, "round {round}: the bump moved the token");
+        if round > 0 {
+            assert_eq!(
+                got,
+                vec![Lookup::Stale],
+                "round {round}: the last put is stale"
+            );
+        }
+        cache
+            .put_many_at(now, vec![(k1.clone(), vec![round])])
+            .await;
+        assert_eq!(
+            cache.get_many_at_epoch(&vocab, one, Bound::Timeout).await.0,
+            vec![Lookup::Hit(vec![round])],
+            "round {round}"
+        );
+        t = Some(now);
+    }
+    cache.bump_epoch(&vocab).await.expect("bump");
+    assert_eq!(
+        cache.get_many_at_epoch(&vocab, one, Bound::Timeout).await.0,
+        vec![Lookup::Stale]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_mint_is_a_miss_counted_as_an_error() {
+    let ns = support::ns("epochmintfail");
+    let (vocab, _) = support::absent_epoch(&ns, "vocab").await;
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = cache("epochmintfail", &proxy.addr(), 100);
+    cache.ready().await;
+    let keys = support::keys(&ns, 2);
+    proxy.hold("SET");
+
+    let (got, token) = cache.get_many_at_epoch(&vocab, &keys, Bound::Timeout).await;
+    proxy.release();
+
+    assert_eq!(got, vec![Lookup::Miss; 2], "the entries are absent");
+    assert_eq!(token, None, "no token to write at");
+    let recorded = support::recorded();
+    let lookups = "yadgar_epochmintfail_cache_lookups_total";
+    assert_eq!(recorded.counter(lookups, "result", "error"), 2);
+    assert_eq!(recorded.counter(lookups, "result", "miss"), 0);
 }

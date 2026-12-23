@@ -19,6 +19,12 @@ struct State {
     commands: Mutex<Vec<Vec<String>>>,
     stalled: AtomicBool,
     accepted: AtomicUsize,
+    /// While set, a command of this name is held before it reaches Valkey.
+    hold: Mutex<Option<String>>,
+    /// `true` while held commands wait; `release` sets it `false`.
+    holding: tokio::sync::watch::Sender<bool>,
+    /// Commands caught by `hold` so far.
+    held: AtomicUsize,
 }
 
 pub struct Proxy {
@@ -82,6 +88,43 @@ impl Proxy {
         self.state.accepted.load(Ordering::SeqCst)
     }
 
+    /// From now on, the next command named `name` (upper case) is held
+    /// before it reaches Valkey, until [`Proxy::release`].
+    pub fn hold(&self, name: &str) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+        self.state.holding.send_replace(true);
+    }
+
+    /// Lets every held command through, and holds nothing more.
+    pub fn release(&self) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.state.holding.send_replace(false);
+    }
+
+    /// Commands caught by [`Proxy::hold`] so far.
+    pub fn held(&self) -> usize {
+        self.state.held.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `n` commands have been caught by [`Proxy::hold`].
+    pub async fn wait_held(&self, n: usize) {
+        for _ in 0..200 {
+            if self.held() >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("proxy: no held command after 1 s");
+    }
+
     /// From now on, Valkey's replies are swallowed: every call stalls.
     pub fn stall(&self) {
         self.state.stalled.store(true, Ordering::SeqCst);
@@ -106,11 +149,21 @@ async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
         let mut buf = vec![0u8; 16 * 1024];
         while let Ok(n @ 1..) = client_read.read(&mut buf).await {
             let names = parser.feed(&buf[..n]);
+            let caught = {
+                let hold = up_state.hold.lock().unwrap_or_else(PoisonError::into_inner);
+                hold.as_ref()
+                    .is_some_and(|h| names.iter().any(|c| c.first() == Some(h)))
+            };
             up_state
                 .commands
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(names);
+            if caught {
+                let mut rx = up_state.holding.subscribe();
+                up_state.held.fetch_add(1, Ordering::SeqCst);
+                let _ = rx.wait_for(|holding| !*holding).await;
+            }
             if server_write.write_all(&buf[..n]).await.is_err() {
                 return;
             }

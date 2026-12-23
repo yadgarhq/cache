@@ -36,8 +36,14 @@ Its value is a random 16-byte token, never a counter (ADR-1800, ADR-1811).
   that won. A fresh token matches no entry ever written, so an eviction
   never makes an old entry valid again.
 - An epoch that cannot be confirmed (a fault, or a stored value that is not
-  16 bytes) makes every key `Error` and returns no token. A read never
-  overwrites such a value.
+  exactly 16 bytes) makes every key `Error` and returns no token. A read
+  never overwrites such a value.
+- If the epoch is absent and the mint fails, every key is `Miss` (the
+  entries are absent) and no token is returned. The metrics count these
+  keys as `result="error"`, not `miss`.
+- The `connected` gauge drops to 0 only for a fault on the hop. A stored
+  value that is not a token, or a failing random source, warns and leaves
+  the gauge as it was.
 - `Cache::put_many_at(token, entries)` writes each entry with the token.
   Pass the token of the read made before you read the source. If a bump
   came in between, the entries land and read as `Stale`.

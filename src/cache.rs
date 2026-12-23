@@ -238,7 +238,9 @@ impl Cache {
     /// NX GET` inside the same bound; racing minters all return the token
     /// that won. An epoch that cannot be confirmed (a fault, or a stored
     /// value that is not a token) makes every key an `Error` and returns no
-    /// token: an entry is never served on an unconfirmed epoch.
+    /// token: an entry is never served on an unconfirmed epoch. An absent
+    /// epoch whose mint fails leaves every key `Miss` (the entries are
+    /// absent) with no token, and counts them `error`.
     pub async fn get_many_at_epoch(
         &self,
         epoch: &Epoch,
@@ -259,15 +261,25 @@ impl Cache {
         let mut names = Vec::with_capacity(keys.len() + 1);
         names.push(epoch_key.as_str());
         names.extend(keys.iter().map(Key::as_str));
-        let (answers, token) = match mget(shared, &names, limit).await {
+        let read = match mget(shared, &names, limit).await {
             Ok(values) => epoch::answers(shared, &epoch_key, values, deadline).await,
             Err(fault) => {
                 shared.fault("get", fault);
-                (vec![Lookup::Error; keys.len()], None)
+                epoch::EpochRead {
+                    answers: vec![Lookup::Error; keys.len()],
+                    token: None,
+                    count_as_error: false,
+                }
             }
         };
-        count(&shared.metrics, &answers);
-        (answers, token)
+        if read.count_as_error {
+            shared
+                .metrics
+                .lookups(LookupResult::Error, read.answers.len());
+        } else {
+            count(&shared.metrics, &read.answers);
+        }
+        (read.answers, read.token)
     }
 
     /// [`Cache::put_many`] at an epoch: each entry stores `token`, which must

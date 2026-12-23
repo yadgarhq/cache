@@ -93,6 +93,15 @@ fn decode_at(value: Option<&[u8]>, current: &EpochToken) -> Lookup {
     }
 }
 
+/// What an epoch `MGET` gave: an answer per key, the token to write at, and
+/// whether the answers count as `error` (an absent epoch that could not be
+/// minted: the keys are `Miss`, as they are absent, but the cache failed).
+pub(crate) struct EpochRead {
+    pub(crate) answers: Vec<Lookup>,
+    pub(crate) token: Option<EpochToken>,
+    pub(crate) count_as_error: bool,
+}
+
 /// The answers of an epoch `MGET`: the epoch's value first, then one
 /// value per key. Mints an absent epoch.
 pub(crate) async fn answers(
@@ -100,37 +109,53 @@ pub(crate) async fn answers(
     epoch_key: &str,
     mut values: Values,
     deadline: Instant,
-) -> (Vec<Lookup>, Option<EpochToken>) {
+) -> EpochRead {
     let current = values.remove(0);
     let n = values.len();
     let Some(current) = current else {
-        return (
-            vec![Lookup::Miss; n],
-            mint(shared, epoch_key, deadline).await,
-        );
+        let token = mint(shared, epoch_key, deadline).await;
+        return EpochRead {
+            answers: vec![Lookup::Miss; n],
+            count_as_error: token.is_none(),
+            token,
+        };
     };
     match EpochToken::from_stored(&current) {
-        Some(token) => {
-            let answers = values
+        Some(token) => EpochRead {
+            answers: values
                 .iter()
                 .map(|v| decode_at(v.as_deref(), &token))
-                .collect();
-            (answers, Some(token))
-        }
+                .collect(),
+            token: Some(token),
+            count_as_error: false,
+        },
         None => {
-            shared.fault("epoch", CacheFault::Reply);
-            (vec![Lookup::Error; n], None)
+            // Valkey answered; the value is not a token. Not a hop fault.
+            shared.warn("epoch", CacheFault::Reply);
+            EpochRead {
+                answers: vec![Lookup::Error; n],
+                token: None,
+                count_as_error: false,
+            }
         }
     }
 }
 
-/// Creates an absent epoch, or adopts the token a racing minter set first.
-/// `None` on a fault: the caller then has no token to write at.
+/// Creates an absent epoch, or adopts the token a racing minter (or a bump)
+/// set first. `None` on a fault: the caller then has no token to write at.
 async fn mint(shared: &Shared, epoch_key: &str, deadline: Instant) -> Option<EpochToken> {
     match try_mint(shared, epoch_key, deadline).await {
-        Ok(token) => {
+        Ok((fresh, None)) => {
             shared.reached();
-            Some(token)
+            Some(fresh)
+        }
+        Ok((_, Some(stored))) => {
+            shared.reached();
+            let token = EpochToken::from_stored(&stored);
+            if token.is_none() {
+                shared.warn("epoch", CacheFault::Reply);
+            }
+            token
         }
         Err(fault) => {
             shared.fault("epoch", fault);
@@ -139,13 +164,13 @@ async fn mint(shared: &Shared, epoch_key: &str, deadline: Instant) -> Option<Epo
     }
 }
 
-/// `SET <epoch key> <fresh token> NX GET`: nil when this token won, else the
-/// token already there.
+/// `SET <epoch key> <fresh token> NX GET`: the fresh token, and nil when it
+/// won, else the value already there.
 async fn try_mint(
     shared: &Shared,
     epoch_key: &str,
     deadline: Instant,
-) -> Result<EpochToken, CacheFault> {
+) -> Result<(EpochToken, Option<Vec<u8>>), CacheFault> {
     let fresh = EpochToken::fresh()?;
     let limit = deadline.saturating_duration_since(Instant::now());
     if limit.is_zero() {
@@ -160,10 +185,7 @@ async fn try_mint(
     let start = Instant::now();
     let reply = tokio::time::timeout(limit, cmd.query_async::<Option<Vec<u8>>>(&mut conn)).await;
     shared.metrics.call(Op::Epoch, start.elapsed());
-    match settle(reply)? {
-        None => Ok(fresh),
-        Some(won) => EpochToken::from_stored(&won).ok_or(CacheFault::Reply),
-    }
+    Ok((fresh, settle(reply)?))
 }
 
 /// `SET <epoch key> <fresh token>`, with no TTL: losing the key is safe.
@@ -195,7 +217,41 @@ fn settle<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Epoch, EpochToken};
+    use super::{decode_at, Epoch, EpochToken};
+    use crate::cache::Lookup;
+    use crate::envelope::{self, VERSION};
+
+    /// An envelope with a token of any length, as no writer of this library
+    /// makes one.
+    fn crafted(token: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut value = vec![VERSION, u8::try_from(token.len()).expect("short token")];
+        value.extend_from_slice(token);
+        value.extend_from_slice(payload);
+        value
+    }
+
+    #[test]
+    fn only_the_exact_token_hits() {
+        let t = EpochToken::fresh().expect("random");
+        let at_t = envelope::encode(Some(t.as_bytes()), b"P");
+        assert_eq!(decode_at(Some(&at_t), &t), Lookup::Hit(b"P".to_vec()));
+
+        let mut other_suffix = *t.as_bytes();
+        other_suffix[15] ^= 0xff;
+        let same_prefix = crafted(&other_suffix, b"P");
+        assert_eq!(decode_at(Some(&same_prefix), &t), Lookup::Stale);
+
+        let first_byte = crafted(&t.as_bytes()[..1], b"P");
+        assert_eq!(decode_at(Some(&first_byte), &t), Lookup::Stale);
+
+        let longer = crafted(&[t.as_bytes().as_slice(), b"x"].concat(), b"P");
+        assert_eq!(decode_at(Some(&longer), &t), Lookup::Stale);
+
+        let plain = envelope::encode(None, b"P");
+        assert_eq!(decode_at(Some(&plain), &t), Lookup::Miss);
+        assert_eq!(decode_at(None, &t), Lookup::Miss);
+        assert_eq!(decode_at(Some(&[0x02, 0]), &t), Lookup::Error);
+    }
 
     #[test]
     fn fresh_tokens_differ() {
@@ -208,6 +264,8 @@ mod tests {
     fn a_stored_value_of_another_length_is_no_token() {
         assert!(EpochToken::from_stored(&[0; 16]).is_some());
         assert!(EpochToken::from_stored(&[0; 15]).is_none());
+        assert!(EpochToken::from_stored(&[0; 17]).is_none());
+        assert!(EpochToken::from_stored(&[0; 32]).is_none());
         assert!(EpochToken::from_stored(b"1").is_none());
     }
 

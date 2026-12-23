@@ -181,10 +181,20 @@ impl Shared {
         self.metrics.connected(true);
     }
 
-    /// Records a fault: the gauge drops to 0, and at most one warning per
-    /// [`WARN_INTERVAL`] names the namespace, the operation and the class.
+    /// Records a fault: the gauge drops to 0, and the fault is warned of
+    /// (see [`Shared::warn`]). A failing random source sent nothing, so it
+    /// says nothing about the hop and leaves the gauge alone.
     pub(crate) fn fault(&self, op: &'static str, fault: CacheFault) {
-        self.metrics.connected(false);
+        if fault != CacheFault::Random {
+            self.metrics.connected(false);
+        }
+        self.warn(op, fault);
+    }
+
+    /// Warns of a fault without touching the gauge, for a reply Valkey did
+    /// send but that this library cannot use. At most one warning per
+    /// [`WARN_INTERVAL`] names the namespace, the operation and the class.
+    pub(crate) fn warn(&self, op: &'static str, fault: CacheFault) {
         let now = Instant::now();
         let due = {
             let mut last = self

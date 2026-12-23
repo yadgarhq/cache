@@ -6,6 +6,8 @@ mod support;
 
 use std::sync::Arc;
 
+use support::proxy::Proxy;
+
 use yadgar_cache::{Bound, Cache, Lookup};
 
 fn replica(ns: &str) -> Cache {
@@ -100,4 +102,50 @@ async fn sixteen_concurrent_first_reads_agree_on_one_token() {
     assert!(tokens.iter().all(|t| *t == first), "one token for all 16");
     let stored = support::raw_get(&epoch_key).await.expect("epoch key");
     assert_eq!(stored.as_slice(), first.as_bytes().as_slice());
+}
+
+#[tokio::test]
+async fn a_mint_that_races_a_bump_adopts_the_bumped_token() {
+    let ns = support::ns("racemintbump");
+    let (vocab, epoch_key) = support::absent_epoch(&ns, "vocab").await;
+    let proxy = Proxy::start(&support::valkey()).await;
+    let reader = Arc::new(Cache::new(
+        ns.clone(),
+        support::settings(1_000, 1_024),
+        support::hop(&proxy.addr()),
+    ));
+    let bumper = replica("racemintbump");
+    reader.ready().await;
+    bumper.ready().await;
+    let k1 = support::key(&ns);
+
+    // The reader's MGET sees no epoch; its SET NX GET is held at the proxy.
+    proxy.hold("SET");
+    let read = {
+        let reader = Arc::clone(&reader);
+        let vocab = vocab.clone();
+        let k1 = k1.clone();
+        tokio::spawn(async move {
+            reader
+                .get_many_at_epoch(&vocab, std::slice::from_ref(&k1), Bound::Timeout)
+                .await
+        })
+    };
+    proxy.wait_held(1).await;
+    bumper.bump_epoch(&vocab).await.expect("bump");
+    let bumped = support::raw_get(&epoch_key).await.expect("epoch key");
+    proxy.release();
+
+    let (got, token) = read.await.expect("read task");
+    assert_eq!(got, vec![Lookup::Miss]);
+    assert_eq!(
+        token.expect("token").as_bytes().as_slice(),
+        bumped.as_slice(),
+        "the reader adopts the bump's token"
+    );
+    assert_eq!(
+        support::raw_get(&epoch_key).await,
+        Some(bumped),
+        "the held mint did not overwrite the bump"
+    );
 }
