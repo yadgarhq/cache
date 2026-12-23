@@ -5,7 +5,8 @@
 //! (ADR-0569). A malformed value refuses the boot and names the variable. The
 //! hop contract is gateway's, with the same variable names (ADR-0845,
 //! ADR-0852). Checks on the content of the TLS files belong to a later stage;
-//! this parse checks presence and shape, and reads the password file.
+//! this parse checks presence and shape, and reads the password file. TLS
+//! files set while TLS is off are a warning, not an error.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,15 @@ impl ConfigError {
             variable: variable.to_owned(),
             detail: detail.into(),
         }
+    }
+
+    /// A TLS hop, which this release cannot dial: TLS arrives in C3.
+    pub(crate) fn tls_unsupported() -> Self {
+        Self::new(
+            TLS_ENABLED,
+            "is \"1\", and this release of yadgar-cache has no TLS (it arrives in \
+             stage C3). It never falls back to cleartext: pin a release with TLS",
+        )
     }
 
     /// The variable the mistake is in.
@@ -227,6 +237,7 @@ impl ValkeyConfig {
         let tls = if parse_switch(TLS_ENABLED, enabled)? {
             Some(tls_files(lookup)?)
         } else {
+            warn_if_cleartext_with_files(lookup);
             None
         };
         let password = match optional(lookup, PASSWORD_FILE) {
@@ -294,6 +305,23 @@ fn addr(lookup: Lookup<'_>) -> Result<String, ConfigError> {
             "must be host:port, with no scheme, userinfo, '/' or whitespace \
              (the value is not shown: it may hold a password)",
         ))
+    }
+}
+
+/// TLS files set while `VALKEY_TLS_ENABLED` is `"0"`: not an error (leaving
+/// the files in place is how a cut-over is reverted), but a line, as
+/// gateway's `src/upstream/tls.rs` writes one. A hop the operator believes is
+/// encrypted, and is not, shows in the boot log.
+fn warn_if_cleartext_with_files(lookup: Lookup<'_>) {
+    if [TLS_CA_FILE, TLS_CLIENT_CERT_FILE, TLS_CLIENT_KEY_FILE]
+        .iter()
+        .any(|name| tls_var(lookup, name).is_some())
+    {
+        tracing::warn!(
+            "{TLS_CA_FILE}, {TLS_CLIENT_CERT_FILE} or {TLS_CLIENT_KEY_FILE} is set but \
+             {TLS_ENABLED} is \"0\", \
+             so the cache hop is dialled in CLEARTEXT and presents no identity"
+        );
     }
 }
 

@@ -39,6 +39,16 @@ allow = [
     # Not avoidable: it is a hard dependency of sqlx's tls-rustls features, and
     # the alternative is native-tls, which D63 rules out.
     "CDLA-Permissive-2.0",
+
+    # ADDED 2026-12-23 for the client (C2), the same decision gateway's
+    # deny.toml recorded on 2026-09-01 when it added `redis`: xxhash-rust, a
+    # hard, non-optional dependency of `redis`, is `BSL-1.0`.
+    #
+    # READ THE SPDX IDENTIFIER, NOT THE ABBREVIATION. `BSL-1.0` is the BOOST
+    # Software License 1.0: permissive, no copyleft, no attribution obligation
+    # on binary distribution. The Business Source License, which D24 keeps out
+    # of this stack, is `BUSL-1.1`, a different licence entirely.
+    "BSL-1.0",
 ]
 confidence-threshold = 0.9
 # The allowlist is a DECIDED set, not a description of today's tree. Entries

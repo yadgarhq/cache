@@ -1,0 +1,167 @@
+//! A TCP proxy in front of the test Valkey. It relays bytes, counts the
+//! commands each connection sends (a streaming RESP parser, so a payload
+//! holding `*` or `$` is never miscounted), and can be switched to stop
+//! answering: from then on it swallows every reply Valkey sends.
+//!
+//! Round trips are counted here, per proxy, rather than read from the
+//! server's global state (`INFO commandstats`), which other tests share.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+#[derive(Default)]
+struct State {
+    commands: Mutex<Vec<String>>,
+    stalled: AtomicBool,
+    accepted: AtomicUsize,
+}
+
+pub struct Proxy {
+    addr: SocketAddr,
+    state: Arc<State>,
+    task: JoinHandle<()>,
+}
+
+impl Proxy {
+    /// A proxy on a fresh local port, relaying to `upstream` (`host:port`).
+    pub async fn start(upstream: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        Self::serve(listener, upstream)
+    }
+
+    /// A proxy on a given local address, relaying to `upstream`.
+    pub async fn start_on(addr: SocketAddr, upstream: &str) -> Self {
+        let listener = TcpListener::bind(addr).await.expect("bind proxy");
+        Self::serve(listener, upstream)
+    }
+
+    fn serve(listener: TcpListener, upstream: &str) -> Self {
+        let addr = listener.local_addr().expect("proxy address");
+        let state = Arc::new(State::default());
+        let upstream = upstream.to_owned();
+        let shared = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                shared.accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(relay(client, upstream.clone(), Arc::clone(&shared)));
+            }
+        });
+        Self { addr, state, task }
+    }
+
+    /// `host:port` to hand a `Cache` as `YADGAR_VALKEY_ADDR`.
+    pub fn addr(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// The names of every command sent through this proxy so far, upper case.
+    pub fn commands(&self) -> Vec<String> {
+        self.state
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Connections accepted so far.
+    pub fn accepted(&self) -> usize {
+        self.state.accepted.load(Ordering::SeqCst)
+    }
+
+    /// From now on, Valkey's replies are swallowed: every call stalls.
+    pub fn stall(&self) {
+        self.state.stalled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
+    let Ok(server) = TcpStream::connect(&upstream).await else {
+        return;
+    };
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let up_state = Arc::clone(&state);
+    let up = tokio::spawn(async move {
+        let mut parser = Parser::default();
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = client_read.read(&mut buf).await {
+            let names = parser.feed(&buf[..n]);
+            up_state
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(names);
+            if server_write.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut buf = vec![0u8; 16 * 1024];
+    while let Ok(n @ 1..) = server_read.read(&mut buf).await {
+        if state.stalled.load(Ordering::SeqCst) {
+            continue;
+        }
+        if client_write.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    up.abort();
+}
+
+/// A streaming parser for the RESP arrays of bulk strings a client sends.
+#[derive(Default)]
+struct Parser {
+    buf: Vec<u8>,
+}
+
+impl Parser {
+    /// Adds bytes; returns the name of every command now complete.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut names = Vec::new();
+        while let Some((used, name)) = command(&self.buf) {
+            names.push(name);
+            self.buf.drain(..used);
+        }
+        names
+    }
+}
+
+/// `<prefix><number>\r\n` at `at`: the number and the offset after the line.
+fn line(buf: &[u8], at: usize, prefix: u8) -> Option<(usize, usize)> {
+    if *buf.get(at)? != prefix {
+        panic!("proxy: unexpected RESP byte {:?}", buf[at] as char);
+    }
+    let end = at + buf[at..].windows(2).position(|w| w == b"\r\n")?;
+    let n = std::str::from_utf8(&buf[at + 1..end]).ok()?.parse().ok()?;
+    Some((n, end + 2))
+}
+
+/// One complete command at the start of `buf`: its length and its name.
+fn command(buf: &[u8]) -> Option<(usize, String)> {
+    let (count, mut at) = line(buf, 0, b'*')?;
+    let mut name = String::new();
+    for i in 0..count {
+        let (len, start) = line(buf, at, b'$')?;
+        let end = start + len;
+        if buf.len() < end + 2 {
+            return None;
+        }
+        if i == 0 {
+            name = String::from_utf8_lossy(&buf[start..end]).to_uppercase();
+        }
+        at = end + 2;
+    }
+    Some((at, name))
+}
