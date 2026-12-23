@@ -121,4 +121,6 @@ fn tls_files_with_tls_off_warn_that_the_hop_is_cleartext() {
     assert_eq!(cleartext_warnings(), 1);
     parse_with(Some(("VALKEY_TLS_CLIENT_CERT_FILE", "/n3/tls.crt")));
     assert_eq!(cleartext_warnings(), 2);
+    parse_with(Some(("VALKEY_TLS_CLIENT_KEY_FILE", "/n3/tls.key")));
+    assert_eq!(cleartext_warnings(), 3);
 }

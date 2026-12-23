@@ -93,6 +93,10 @@ type Totals = HashMap<(String, Vec<(String, String)>), (u64, usize)>;
 pub struct Recorded {
     snapshotter: Snapshotter,
     totals: Mutex<Totals>,
+    /// The value each unlabelled gauge held at the latest snapshot that
+    /// carried it. The recorder zeroes a gauge it reads, so read a gauge
+    /// right after the event under test, with no other test snapshotting.
+    gauges: Mutex<HashMap<String, f64>>,
 }
 
 pub fn recorded() -> &'static Recorded {
@@ -106,6 +110,7 @@ pub fn recorded() -> &'static Recorded {
         Recorded {
             snapshotter,
             totals: Mutex::new(HashMap::new()),
+            gauges: Mutex::new(HashMap::new()),
         }
     })
 }
@@ -113,6 +118,7 @@ pub fn recorded() -> &'static Recorded {
 impl Recorded {
     fn fold(&self) -> std::sync::MutexGuard<'_, Totals> {
         let mut totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gauges = self.gauges.lock().unwrap_or_else(PoisonError::into_inner);
         for (key, _, _, value) in self.snapshotter.snapshot().into_vec() {
             let key = key.key();
             let mut labels: Vec<(String, String)> = key
@@ -120,14 +126,27 @@ impl Recorded {
                 .map(|l| (l.key().to_owned(), l.value().to_owned()))
                 .collect();
             labels.sort();
-            let entry = totals.entry((key.name().to_owned(), labels)).or_default();
+            let name = key.name().to_owned();
+            let entry = totals.entry((name.clone(), labels)).or_default();
             match value {
                 DebugValue::Counter(n) => entry.0 += n,
                 DebugValue::Histogram(samples) => entry.1 += samples.len(),
-                DebugValue::Gauge(_) => {}
+                DebugValue::Gauge(v) => {
+                    gauges.insert(name.clone(), v.into_inner());
+                }
             }
         }
         totals
+    }
+
+    /// An unlabelled gauge's value, or `None` when it was never set.
+    pub fn gauge(&self, name: &str) -> Option<f64> {
+        drop(self.fold());
+        self.gauges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .copied()
     }
 
     /// The running total of a counter with one label.

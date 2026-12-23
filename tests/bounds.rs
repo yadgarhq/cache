@@ -147,3 +147,60 @@ async fn a_caller_bound_shorter_than_the_timeout_wins() {
         "returned after {took:?}"
     );
 }
+
+/// Pins the manager's response budget at two thirds of TIMEOUT_MS. At 300 ms
+/// a stall is reported at 200 ms by the inner budget; a factor of 1.0 would
+/// report it at the outer 300 ms.
+#[tokio::test]
+async fn a_stall_is_reported_by_the_two_thirds_response_budget() {
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = Cache::new(
+        support::ns("boundsinner"),
+        support::settings(300, MAX),
+        support::hop(&proxy.addr()),
+    );
+    cache.ready().await;
+    let keys = support::keys(&support::ns("boundsinner"), 1);
+    proxy.stall();
+
+    let start = Instant::now();
+    let got = cache.get_many(&keys, Bound::Timeout).await;
+    let took = start.elapsed();
+
+    assert_eq!(got, vec![Lookup::Error]);
+    assert!(
+        took >= Duration::from_millis(200),
+        "returned after {took:?}"
+    );
+    assert!(took < Duration::from_millis(280), "returned after {took:?}");
+}
+
+/// A write against a stalled server ends within its bound, as an error that
+/// is counted and dropped.
+#[tokio::test]
+async fn a_stalled_write_ends_within_the_timeout() {
+    let recorded = support::recorded();
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = Cache::new(
+        support::ns("boundsput"),
+        support::settings(25, MAX),
+        support::hop(&proxy.addr()),
+    );
+    cache.ready().await;
+    let k1 = support::key(&support::ns("boundsput"));
+    proxy.stall();
+
+    let start = Instant::now();
+    let outcome = cache.put_many(vec![(k1, b"P".to_vec())]).await;
+    let took = start.elapsed();
+
+    assert_eq!((outcome.ok, outcome.error), (0, 1));
+    assert!(
+        took < Duration::from_millis(25 + 200),
+        "returned after {took:?}"
+    );
+    assert_eq!(
+        recorded.counter("yadgar_boundsput_cache_writes_total", "result", "error"),
+        1
+    );
+}

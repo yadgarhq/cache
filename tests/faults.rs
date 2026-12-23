@@ -3,7 +3,8 @@
 
 mod support;
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use support::proxy::Proxy;
@@ -41,6 +42,56 @@ fn clear_env() {
 fn free_addr() -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.local_addr().expect("address")
+}
+
+/// A listener that accepts and counts connections and never answers, so a
+/// dial against it stays pending (the handshake waits for a reply).
+async fn silent_listener() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address").to_string();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    (addr, accepted)
+}
+
+#[tokio::test]
+async fn a_call_never_dials_while_the_warm_up_is_pending() {
+    let (addr, accepted) = silent_listener().await;
+    let ns = support::ns("faultsnodial");
+    let cache = Cache::new(
+        ns.clone(),
+        support::settings(50, 1_024),
+        support::hop(&addr),
+    );
+    // The warm-up dials once and waits on the silent handshake.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "the warm-up's one dial");
+
+    let keys = support::keys(&ns, 2);
+    for _ in 0..20 {
+        let start = Instant::now();
+        assert_eq!(
+            cache.get_many(&keys, Bound::Timeout).await,
+            vec![Lookup::Error; 2]
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "a call waited on a dial"
+        );
+        let outcome = cache.put_many(vec![(keys[0].clone(), b"P".to_vec())]).await;
+        assert_eq!(outcome.error, 1);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "no call dialled");
 }
 
 #[tokio::test]

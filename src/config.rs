@@ -313,9 +313,13 @@ fn addr(lookup: Lookup<'_>) -> Result<String, ConfigError> {
 /// gateway's `src/upstream/tls.rs` writes one. A hop the operator believes is
 /// encrypted, and is not, shows in the boot log.
 fn warn_if_cleartext_with_files(lookup: Lookup<'_>) {
-    if tls_var(lookup, TLS_CA_FILE).is_some() || tls_var(lookup, TLS_CLIENT_CERT_FILE).is_some() {
+    if [TLS_CA_FILE, TLS_CLIENT_CERT_FILE, TLS_CLIENT_KEY_FILE]
+        .iter()
+        .any(|name| tls_var(lookup, name).is_some())
+    {
         tracing::warn!(
-            "{TLS_CA_FILE} or {TLS_CLIENT_CERT_FILE} is set but {TLS_ENABLED} is \"0\", \
+            "{TLS_CA_FILE}, {TLS_CLIENT_CERT_FILE} or {TLS_CLIENT_KEY_FILE} is set but \
+             {TLS_ENABLED} is \"0\", \
              so the cache hop is dialled in CLEARTEXT and presents no identity"
         );
     }

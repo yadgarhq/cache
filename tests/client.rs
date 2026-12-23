@@ -32,7 +32,12 @@ async fn a_written_entry_reads_back_and_carries_the_ttl() {
     assert_eq!(got, vec![Lookup::Hit(b"P".to_vec())]);
 
     let pttl: i64 = support::raw().await.pttl(k1.as_str()).await.expect("PTTL");
-    assert!(pttl > 0, "PTTL {pttl}: every write carries a TTL");
+    // The lower bound pins the unit: PX is milliseconds, so a TTL sent in
+    // seconds (300 ms) fails here.
+    assert!(
+        pttl > 300_000 - 1_000,
+        "PTTL {pttl}: every write carries the configured TTL"
+    );
     assert!(pttl <= 300_000, "PTTL {pttl} exceeds the configured 300 s");
 }
 
