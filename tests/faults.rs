@@ -198,9 +198,8 @@ fn an_enabled_cache_from_env_refuses_a_bad_hop_by_name() {
         missing_switch.expect("refused").variable(),
         "VALKEY_TLS_ENABLED"
     );
-    // TLS arrives in C3; until then a TLS hop refuses the boot rather than
-    // dialling anything.
-    assert_eq!(tls.expect("refused").variable(), "VALKEY_TLS_ENABLED");
+    // A CA bundle that cannot be read refuses the boot by name (C3).
+    assert_eq!(tls.expect("refused").variable(), "VALKEY_TLS_CA_FILE");
 }
 
 #[tokio::test]

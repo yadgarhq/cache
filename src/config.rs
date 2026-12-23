@@ -4,13 +4,18 @@
 //! Every setting is required in the environment with no compiled-in default
 //! (ADR-0569). A malformed value refuses the boot and names the variable. The
 //! hop contract is gateway's, with the same variable names (ADR-0845,
-//! ADR-0852). Checks on the content of the TLS files belong to a later stage;
-//! this parse checks presence and shape, and reads the password file. TLS
-//! files set while TLS is off are a warning, not an error.
+//! ADR-0852). This parse checks presence and shape, reads the password file,
+//! and reads and checks the TLS files ([`crate::tls`]) once. TLS files set
+//! while TLS is off are a warning, not an error.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::tls::{
+    Material, CA_FILE as TLS_CA_FILE, CLIENT_CERT_FILE as TLS_CLIENT_CERT_FILE,
+    CLIENT_KEY_FILE as TLS_CLIENT_KEY_FILE,
+};
 
 /// A configuration mistake. The message names the variable; it never holds
 /// the content of a file.
@@ -22,20 +27,11 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(variable: &str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(variable: &str, detail: impl Into<String>) -> Self {
         Self {
             variable: variable.to_owned(),
             detail: detail.into(),
         }
-    }
-
-    /// A TLS hop, which this release cannot dial: TLS arrives in C3.
-    pub(crate) fn tls_unsupported() -> Self {
-        Self::new(
-            TLS_ENABLED,
-            "is \"1\", and this release of yadgar-cache has no TLS (it arrives in \
-             stage C3). It never falls back to cleartext: pin a release with TLS",
-        )
     }
 
     /// The variable the mistake is in.
@@ -165,9 +161,6 @@ impl CacheSettings {
 const ADDR: &str = "YADGAR_VALKEY_ADDR";
 const PASSWORD_FILE: &str = "YADGAR_VALKEY_PASSWORD_FILE";
 const TLS_ENABLED: &str = "VALKEY_TLS_ENABLED";
-const TLS_CA_FILE: &str = "VALKEY_TLS_CA_FILE";
-const TLS_CLIENT_CERT_FILE: &str = "VALKEY_TLS_CLIENT_CERT_FILE";
-const TLS_CLIENT_KEY_FILE: &str = "VALKEY_TLS_CLIENT_KEY_FILE";
 const TLS_DOMAIN: &str = "VALKEY_TLS_DOMAIN";
 
 /// The Valkey password. `Debug` never prints it.
@@ -187,11 +180,13 @@ impl fmt::Debug for Password {
     }
 }
 
-/// The TLS files of the hop: the CA, and the client leaf when one is set.
+/// The TLS files of the hop: the CA, and the client leaf when one is set,
+/// with the bytes read from them once at boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsFiles {
     ca: PathBuf,
     client: Option<(PathBuf, PathBuf)>,
+    material: Material,
 }
 
 impl TlsFiles {
@@ -205,6 +200,11 @@ impl TlsFiles {
 
     pub fn client_key(&self) -> Option<&Path> {
         self.client.as_ref().map(|(_, key)| key.as_path())
+    }
+
+    /// The checked bytes, read at boot.
+    pub(crate) fn material(&self) -> &Material {
+        &self.material
     }
 }
 
@@ -346,9 +346,15 @@ fn tls_files(lookup: Lookup<'_>) -> Result<TlsFiles, ConfigError> {
         (Some(_), None) => return Err(both_or_neither(TLS_CLIENT_KEY_FILE, TLS_CLIENT_CERT_FILE)),
         (None, Some(_)) => return Err(both_or_neither(TLS_CLIENT_CERT_FILE, TLS_CLIENT_KEY_FILE)),
     };
+    let ca = PathBuf::from(ca);
+    let pair = client
+        .as_ref()
+        .map(|(cert, key)| (cert.as_path(), key.as_path()));
+    let material = Material::read(&ca, pair)?;
     Ok(TlsFiles {
-        ca: PathBuf::from(ca),
+        ca,
         client,
+        material,
     })
 }
 

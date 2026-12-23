@@ -98,6 +98,19 @@ pub struct Cache {
     mode: Mode,
 }
 
+/// Installs `ring` as the process's `rustls` provider unless one is already
+/// installed, which then stands (an `Err` here). `rustls` picks a default
+/// from its crate features only when exactly one provider feature is on: a
+/// consumer whose tree also enables `aws-lc-rs` on `rustls` would otherwise
+/// panic at the first TLS dial. Idempotent, and it cannot panic.
+fn install_crypto_provider() {
+    // `default_provider` is deprecated from rustls 0.23.48 for lacking
+    // post-quantum key exchange. `ring` is the estate's provider (D63), and
+    // the alternative here is a panic, not a better provider.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl Drop for Cache {
     fn drop(&mut self) {
         if let Mode::Enabled { warm, .. } = &self.mode {
@@ -112,6 +125,9 @@ impl Cache {
     pub fn new(ns: Namespace, settings: CacheSettings, valkey: ValkeyConfig) -> Self {
         if !settings.enabled() {
             return Self::disabled(ns);
+        }
+        if valkey.tls().is_some() {
+            install_crypto_provider();
         }
         let shared = Arc::new(Shared::new(ns.as_str(), &valkey, settings.timeout()));
         let warm = tokio::spawn(connection::warm(Arc::downgrade(&shared))).abort_handle();
@@ -150,9 +166,6 @@ impl Cache {
             return Ok(Self::disabled(ns));
         }
         let valkey = ValkeyConfig::from_lookup(lookup)?;
-        if valkey.tls().is_some() {
-            return Err(ConfigError::tls_unsupported());
-        }
         Ok(Self::new(ns, settings, valkey))
     }
 

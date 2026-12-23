@@ -2,7 +2,9 @@
 //! what it uses, so some helpers are unused in some binaries.
 #![allow(dead_code)]
 
+pub mod capture;
 pub mod proxy;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -52,20 +52,33 @@ pub enum CacheFault {
     /// Valkey answered with an error or a reply of the wrong shape.
     #[error("reply")]
     Reply,
-    /// The hop names TLS, and this release has no TLS (it arrives in C3). The
-    /// cache never dials, and never falls back to cleartext.
-    #[error("tls unsupported in this release")]
-    TlsUnsupported,
+    /// The TLS handshake failed: the server's certificate did not verify
+    /// against the CA bundle, or the server refused the client leaf. Never a
+    /// reason to dial in cleartext.
+    #[error("tls")]
+    Tls,
 }
+
+/// The estate Valkey's fixed TLS listener (B-V2, ADR-0852), as gateway's
+/// `src/limit/valkey.rs`. With TLS on, the port of `YADGAR_VALKEY_ADDR` is
+/// the plaintext one and is never dialled.
+const TLS_PORT: u16 = 6380; // ADR-0569-EXCEPTION(CC): the estate Valkey's fixed TLS port (B-V2), part of the hop contract, not a tuning knob.
 
 /// Sorts a `redis` error into a fault class. Authentication first: a wrong
 /// password fails the handshake, which `redis` also reports as a failed
-/// connection (gateway `src/limit/script.rs`, `classify`).
+/// connection (gateway `src/limit/script.rs`, `classify`). TLS before I/O:
+/// `tokio-rustls` reports a handshake failure as an `io::Error` wrapping a
+/// `rustls::Error`. `InvalidClientConfig` is TLS too: `redis` reports a leaf
+/// `rustls` will not take that way, when the client config is built.
 pub(crate) fn classify(e: &redis::RedisError) -> CacheFault {
     if e.kind() == redis::ErrorKind::AuthenticationFailed
         || matches!(e.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM"))
     {
         CacheFault::Authentication
+    } else if e.kind() == redis::ErrorKind::InvalidClientConfig
+        || std::error::Error::source(e).is_some_and(holds_tls_error)
+    {
+        CacheFault::Tls
     } else if e.is_connection_refusal() {
         CacheFault::Refused
     } else if e.is_timeout() {
@@ -75,6 +88,31 @@ pub(crate) fn classify(e: &redis::RedisError) -> CacheFault {
     } else {
         CacheFault::Reply
     }
+}
+
+/// Whether `err` or anything in its source chain is a `rustls::Error`.
+/// `redis` keeps its inner error as an `Arc<dyn Error>`, and an `io::Error`
+/// carries its payload in `get_ref`, outside the source chain; both are
+/// opened here.
+fn holds_tls_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    type Shared = std::sync::Arc<dyn std::error::Error + Send + Sync>;
+    if err.is::<rustls::Error>() {
+        return true;
+    }
+    if let Some(inner) = err.downcast_ref::<Shared>() {
+        let inner: &(dyn std::error::Error + 'static) = &**inner;
+        return holds_tls_error(inner);
+    }
+    if let Some(inner) = err
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+    {
+        let inner: &(dyn std::error::Error + 'static) = inner;
+        if holds_tls_error(inner) {
+            return true;
+        }
+    }
+    err.source().is_some_and(holds_tls_error)
 }
 
 /// The warm-up's wait after a failed attempt.
@@ -180,13 +218,22 @@ impl Shared {
     }
 }
 
+/// The client, with TLS when the hop names it: `rediss://<host>:6380`, the
+/// CA bundle as the only trust anchors, and the client leaf. TLS on never
+/// falls back to cleartext: the scheme and the certificates are decided from
+/// the same `valkey.tls()` (ADR-0514's rule).
 fn client(valkey: &ValkeyConfig) -> Result<redis::Client, CacheFault> {
-    if valkey.tls().is_some() {
-        return Err(CacheFault::TlsUnsupported);
-    }
-    let info = format!("redis://{}", valkey.addr())
-        .into_connection_info()
-        .map_err(|e| classify(&e))?;
+    let addr = valkey.addr();
+    let url = match valkey.tls() {
+        None => format!("redis://{addr}"),
+        Some(_) => {
+            // The host half only: the port of the address is the plaintext
+            // listener, never dialled under TLS.
+            let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+            format!("rediss://{host}:{TLS_PORT}")
+        }
+    };
+    let info = url.into_connection_info().map_err(|e| classify(&e))?;
     let info = match valkey.password() {
         Some(password) => {
             let settings = info
@@ -197,14 +244,18 @@ fn client(valkey: &ValkeyConfig) -> Result<redis::Client, CacheFault> {
         }
         None => info,
     };
-    redis::Client::open(info).map_err(|e| classify(&e))
+    match valkey.tls() {
+        None => redis::Client::open(info),
+        // The crypto provider is the process default; `Cache::new` installs
+        // `ring` before this runs, unless the consumer installed one first.
+        Some(tls) => redis::Client::build_with_tls(info, tls.material().certificates()),
+    }
+    .map_err(|e| classify(&e))
 }
 
 /// The background warm-up: dials until connected, every [`RETRY`], or every
 /// [`REFUSED_RETRY`] after a credential refusal. Holds the state weakly, so
-/// a dropped `Cache` ends it (the `Cache` also aborts it on drop). A client
-/// that cannot be built (TLS in this release) is reported once and never
-/// dialled.
+/// a dropped `Cache` ends it (the `Cache` also aborts it on drop).
 pub(crate) async fn warm(shared: Weak<Shared>) {
     loop {
         let Some(state) = shared.upgrade() else {
@@ -215,9 +266,6 @@ pub(crate) async fn warm(shared: Weak<Shared>) {
             Err(fault) => fault,
         };
         state.fault("connect", fault);
-        if fault == CacheFault::TlsUnsupported {
-            return;
-        }
         drop(state);
         tokio::time::sleep(retry_after(fault)).await;
     }
@@ -225,7 +273,27 @@ pub(crate) async fn warm(shared: Weak<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{retry_after, CacheFault, REFUSED_RETRY, RETRY};
+    use super::{classify, retry_after, CacheFault, REFUSED_RETRY, RETRY};
+
+    #[test]
+    fn an_invalid_client_config_is_a_tls_fault() {
+        let e = redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "Unable to build client with TLS parameters provided.",
+        ));
+        assert_eq!(classify(&e), CacheFault::Tls);
+    }
+
+    #[test]
+    fn a_rustls_error_inside_an_io_error_is_a_tls_fault() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert_eq!(classify(&redis::RedisError::from(io)), CacheFault::Tls);
+        let plain = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone");
+        assert_eq!(classify(&redis::RedisError::from(plain)), CacheFault::Io);
+    }
 
     #[test]
     fn a_refused_credential_backs_off_longer_than_an_outage() {

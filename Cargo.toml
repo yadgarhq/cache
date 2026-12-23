@@ -20,15 +20,29 @@ all = { level = "deny", priority = -1 }
 sha2 = "0.11"
 thiserror = "2"
 
-# The client (C2). Gateway's version line, so the estate builds one `redis`.
-# Default features off; `tokio-comp` is the async client and
-# `connection-manager` the reconnecting multiplexed connection. NO TLS FEATURE
-# YET: the hop's TLS, the client leaf and the `rustls` crypto provider arrive
-# together in C3, so this release links no `rustls` at all. No `script`: the
-# library runs no Lua.
+# The client (C2) and its TLS (C3). Gateway's version line and features, so
+# the estate builds one `redis`. Default features off; `tokio-comp` is the
+# async client, `connection-manager` the reconnecting multiplexed connection,
+# and `tokio-rustls-comp` the hop's TLS (ADR-0852). No `script`: the library
+# runs no Lua.
 redis = { version = "1.6", default-features = false, features = [
   "tokio-comp",
   "connection-manager",
+  "tokio-rustls-comp",
+] }
+# THE CRYPTO PROVIDER, NAMED HERE. `redis`'s own `rustls` is
+# `default-features = false` and selects no provider; gateway gets `ring` from
+# another dependency, and this library has none. Without this line
+# `rustls::ClientConfig::builder()` panics at the first TLS dial. `ring`, not
+# `aws-lc-rs` (D63: aws-lc-rs needs cmake and breaks the musl build).
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+] }
+# PEM parsing for the boot-time checks on the CA bundle and the client leaf
+# (`src/tls.rs`), as gateway's `src/limit/transport.rs`.
+rustls-pki-types = { version = "1", default-features = false, features = [
+  "alloc",
 ] }
 # The warm-up task, the per-call bounds and the ready signal.
 tokio = { version = "1", default-features = false, features = [
@@ -50,6 +64,12 @@ tokio = { version = "1", features = [
 # A recorder to assert against (the metrics criteria).
 metrics-util = { version = "0.20", default-features = false, features = [
   "debugging",
+] }
+# The TLS suite's authority and leaves, minted per run: a fixture key in the
+# repository is a secret in the repository (gateway's reasoning).
+rcgen = { version = "0.14", default-features = false, features = [
+  "pem",
+  "ring",
 ] }
 # A capturing subscriber (the log criteria).
 tracing-subscriber = { version = "0.3", default-features = false, features = [
