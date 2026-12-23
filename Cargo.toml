@@ -1,0 +1,15 @@
+[package]
+name = "yadgar-cache"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+description = "The D19 cache library: keys, budgets, epochs and metrics over the shared Valkey."
+repository = "https://github.com/yadgarhq/cache"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# D59: warnings are errors at commit time, not in review.
+all = { level = "deny", priority = -1 }
