@@ -12,7 +12,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::cache::{Lookup, Values};
-use crate::connection::{classify, CacheFault, Shared};
+use crate::connection::{CacheFault, Shared};
 use crate::envelope::{self, TOKEN_LEN};
 use crate::key::{check_name, NameError, KEY_PREFIX};
 use crate::metrics::Op;
@@ -145,12 +145,8 @@ pub(crate) async fn answers(
 /// set first. `None` on a fault: the caller then has no token to write at.
 async fn mint(shared: &Shared, epoch_key: &str, deadline: Instant) -> Option<EpochToken> {
     match try_mint(shared, epoch_key, deadline).await {
-        Ok((fresh, None)) => {
-            shared.reached();
-            Some(fresh)
-        }
+        Ok((fresh, None)) => Some(fresh),
         Ok((_, Some(stored))) => {
-            shared.reached();
             let token = EpochToken::from_stored(&stored);
             if token.is_none() {
                 shared.warn("epoch", CacheFault::Reply);
@@ -176,16 +172,17 @@ async fn try_mint(
     if limit.is_zero() {
         return Err(CacheFault::Timeout);
     }
-    let mut conn = shared.conn().ok_or(CacheFault::NotConnected)?;
+    let mut link = shared.link()?;
     let mut cmd = redis::cmd("SET");
     cmd.arg(epoch_key)
         .arg(fresh.as_bytes().as_slice())
         .arg("NX")
         .arg("GET");
     let start = Instant::now();
-    let reply = tokio::time::timeout(limit, cmd.query_async::<Option<Vec<u8>>>(&mut conn)).await;
+    let reply =
+        tokio::time::timeout(limit, cmd.query_async::<Option<Vec<u8>>>(&mut link.conn)).await;
     shared.metrics.call(Op::Epoch, start.elapsed());
-    Ok((fresh, settle(reply)?))
+    Ok((fresh, shared.outcome(&link, reply)?))
 }
 
 /// `SET <epoch key> <fresh token>`, with no TTL: losing the key is safe.
@@ -195,24 +192,13 @@ pub(crate) async fn bump(
     limit: Duration,
 ) -> Result<(), CacheFault> {
     let fresh = EpochToken::fresh()?;
-    let mut conn = shared.conn().ok_or(CacheFault::NotConnected)?;
+    let mut link = shared.link()?;
     let mut cmd = redis::cmd("SET");
     cmd.arg(epoch_key).arg(fresh.as_bytes().as_slice());
     let start = Instant::now();
-    let reply = tokio::time::timeout(limit, cmd.query_async::<()>(&mut conn)).await;
+    let reply = tokio::time::timeout(limit, cmd.query_async::<()>(&mut link.conn)).await;
     shared.metrics.call(Op::Bump, start.elapsed());
-    settle(reply)
-}
-
-/// A bounded command's reply as a fault class.
-fn settle<T>(
-    reply: Result<redis::RedisResult<T>, tokio::time::error::Elapsed>,
-) -> Result<T, CacheFault> {
-    match reply {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(classify(&e)),
-        Err(_) => Err(CacheFault::Timeout),
-    }
+    shared.outcome(&link, reply)
 }
 
 #[cfg(test)]

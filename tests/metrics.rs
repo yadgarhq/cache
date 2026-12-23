@@ -8,8 +8,8 @@ use yadgar_cache::{Bound, Cache, Lookup};
 /// run one at a time: a gauge is read right after the event under test.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// `connected` is never set before a call, 0 after a fault and 1 after a call
-/// reached Valkey.
+/// `connected` is never set before the first dial or call, 0 after a failed
+/// dial and 1 after a call reached Valkey.
 #[tokio::test]
 async fn connected_is_zero_after_a_fault_and_one_after_a_reply() {
     let _serial = SERIAL.lock().await;
@@ -29,8 +29,10 @@ async fn connected_is_zero_after_a_fault_and_one_after_a_reply() {
         support::hop(&closed.to_string()),
     );
     assert_eq!(cold.get(&k1, Bound::Timeout).await, Lookup::Error);
+    // A call's fault only warns; the warm-up's failed dial sets the 0.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     drop(cold);
-    assert_eq!(recorded.gauge(gauge), Some(0.0), "a fault sets 0");
+    assert_eq!(recorded.gauge(gauge), Some(0.0), "a failed connect sets 0");
 
     let live = Cache::new(
         ns,

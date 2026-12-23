@@ -113,7 +113,8 @@ impl Metrics {
             .record(took.as_secs_f64());
     }
 
-    /// 1 after a call reached Valkey, 0 after a fault.
+    /// 1 after a reply, 0 after a response timeout, a lost connection or a
+    /// failed dial. Set only for the connection that saw it.
     pub(crate) fn connected(&self, up: bool) {
         metrics::gauge!(self.connected.clone()).set(if up { 1.0 } else { 0.0 });
     }

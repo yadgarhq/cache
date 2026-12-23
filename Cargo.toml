@@ -26,12 +26,12 @@ getrandom = "0.3"
 
 # The client (C2) and its TLS (C3). Gateway's version line and features, so
 # the estate builds one `redis`. Default features off; `tokio-comp` is the
-# async client, `connection-manager` the reconnecting multiplexed connection,
-# and `tokio-rustls-comp` the hop's TLS (ADR-0852). No `script`: the library
-# runs no Lua.
+# async client and its multiplexed connection, and `tokio-rustls-comp` the
+# hop's TLS (ADR-0852). No `connection-manager`: its `ConnectionManager`
+# redials inline from the call that saw a loss, and here only the warm-up
+# task dials (yaadgaar 1119). No `script`: the library runs no Lua.
 redis = { version = "1.6", default-features = false, features = [
   "tokio-comp",
-  "connection-manager",
   "tokio-rustls-comp",
 ] }
 # THE CRYPTO PROVIDER, NAMED HERE. `redis`'s own `rustls` is

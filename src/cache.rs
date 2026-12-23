@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::config::{CacheSettings, ConfigError, ValkeyConfig};
-use crate::connection::{self, classify, CacheFault, Shared};
+use crate::connection::{self, CacheFault, Shared};
 use crate::envelope;
 use crate::epoch::{self, Epoch, EpochToken};
 use crate::key::{Key, Namespace};
@@ -170,8 +170,10 @@ impl Cache {
         Ok(Self::new(ns, settings, valkey))
     }
 
-    /// Resolves once the warm-up has connected. Never resolves for a
-    /// disabled cache. For tests and readiness logs; gate nothing on it.
+    /// Resolves while the cache holds a connection: at once when it does,
+    /// else when the warm-up next connects (after a lost connection too).
+    /// Never resolves for a disabled cache. For tests and readiness logs;
+    /// gate nothing on it.
     pub async fn ready(&self) {
         match &self.mode {
             Mode::Disabled(_) => std::future::pending().await,
@@ -305,9 +307,8 @@ impl Cache {
         };
         let result = epoch::bump(shared, &epoch.key(shared.ns()), settings.timeout()).await;
         shared.metrics.bump(result.is_ok());
-        match result {
-            Ok(()) => shared.reached(),
-            Err(fault) => shared.fault("bump", fault),
+        if let Err(fault) = result {
+            shared.fault("bump", fault);
         }
         result
     }
@@ -416,22 +417,17 @@ pub(crate) type Values = Vec<Option<Vec<u8>>>;
 
 /// One `MGET`, inside an outer timeout of `limit`.
 async fn mget(shared: &Shared, keys: &[&str], limit: Duration) -> Result<Values, CacheFault> {
-    let mut conn = shared.conn().ok_or(CacheFault::NotConnected)?;
+    let mut link = shared.link()?;
     let mut cmd = redis::cmd("MGET");
     for key in keys {
         cmd.arg(*key);
     }
     let start = Instant::now();
-    let reply = tokio::time::timeout(limit, cmd.query_async::<Values>(&mut conn)).await;
+    let reply = tokio::time::timeout(limit, cmd.query_async::<Values>(&mut link.conn)).await;
     shared.metrics.call(Op::Get, start.elapsed());
-    match reply {
-        Ok(Ok(values)) if values.len() == keys.len() => {
-            shared.reached();
-            Ok(values)
-        }
-        Ok(Ok(_)) => Err(CacheFault::Reply),
-        Ok(Err(e)) => Err(classify(&e)),
-        Err(_) => Err(CacheFault::Timeout),
+    match shared.outcome(&link, reply)? {
+        values if values.len() == keys.len() => Ok(values),
+        _ => Err(CacheFault::Reply),
     }
 }
 
@@ -443,9 +439,9 @@ async fn write(
     limit: Duration,
 ) -> WriteOutcome {
     let n = entries.len();
-    let result = match shared.conn() {
-        None => Err(CacheFault::NotConnected),
-        Some(mut conn) => {
+    let result = match shared.link() {
+        Err(fault) => Err(fault),
+        Ok(mut link) => {
             let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
             let mut pipe = redis::pipe();
             for (key, value) in &entries {
@@ -457,18 +453,13 @@ async fn write(
                     .ignore();
             }
             let start = Instant::now();
-            let reply = tokio::time::timeout(limit, pipe.query_async::<()>(&mut conn)).await;
+            let reply = tokio::time::timeout(limit, pipe.query_async::<()>(&mut link.conn)).await;
             shared.metrics.call(Op::Put, start.elapsed());
-            match reply {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(classify(&e)),
-                Err(_) => Err(CacheFault::Timeout),
-            }
+            shared.outcome(&link, reply)
         }
     };
     match result {
         Ok(()) => {
-            shared.reached();
             shared.metrics.writes(WriteResult::Ok, n);
             WriteOutcome {
                 ok: n,
