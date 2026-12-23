@@ -1,7 +1,11 @@
-//! C1: per-consumer settings and the Valkey hop configuration. No network.
+//! C1: per-consumer settings and the Valkey hop configuration; C3: the
+//! checks on the TLS files. No network.
+
+mod support;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use yadgar_cache::{CacheSettings, ValkeyConfig};
@@ -133,6 +137,37 @@ fn valkey(pairs: &[(&str, &str)]) -> Result<ValkeyConfig, String> {
 
 const ADDR: (&str, &str) = ("YADGAR_VALKEY_ADDR", "valkey.yadgar:6379");
 
+/// A real CA, client certificate and client key on disk: a TLS hop reads
+/// and checks its files at parse time.
+struct Pem {
+    ca: String,
+    cert: String,
+    key: String,
+}
+
+impl Pem {
+    fn ca_bytes(&self) -> Vec<u8> {
+        std::fs::read(&self.ca).expect("ca")
+    }
+}
+
+fn pem() -> &'static Pem {
+    static PEM: OnceLock<Pem> = OnceLock::new();
+    PEM.get_or_init(|| {
+        let authority = support::tls::Authority::new("config test authority");
+        let (cert, key) = authority.client_leaf();
+        let path = |name: &str, content: &str| {
+            let path = scratch(name, content.as_bytes());
+            path.to_str().expect("utf-8 path").to_owned()
+        };
+        Pem {
+            ca: path("pem-ca.pem", &authority.pem()),
+            cert: path("pem-client.pem", &cert),
+            key: path("pem-client-key.pem", &key),
+        }
+    })
+}
+
 #[test]
 fn plaintext_minimal_config_parses() {
     let c = valkey(&[ADDR, ("VALKEY_TLS_ENABLED", "0")]).expect("valid");
@@ -212,7 +247,7 @@ fn client_pair_is_both_or_neither() {
     let base = [
         ADDR,
         ("VALKEY_TLS_ENABLED", "1"),
-        ("VALKEY_TLS_CA_FILE", "/ca.pem"),
+        ("VALKEY_TLS_CA_FILE", pem().ca.as_str()),
     ];
     let mut only_cert = base.to_vec();
     only_cert.push(("VALKEY_TLS_CLIENT_CERT_FILE", "/tls.crt"));
@@ -226,7 +261,7 @@ fn client_pair_is_both_or_neither() {
 
     let neither = valkey(&base).expect("neither");
     let tls = neither.tls().expect("tls on");
-    assert_eq!(tls.ca(), Path::new("/ca.pem"));
+    assert_eq!(tls.ca(), Path::new(&pem().ca));
     assert!(tls.client_certificate().is_none() && tls.client_key().is_none());
 }
 
@@ -331,18 +366,18 @@ fn watched_files_lists_ca_cert_key_password_in_order() {
     let c = valkey(&[
         ADDR,
         ("VALKEY_TLS_ENABLED", "1"),
-        ("VALKEY_TLS_CA_FILE", "/tls/ca.crt"),
-        ("VALKEY_TLS_CLIENT_CERT_FILE", "/tls/tls.crt"),
-        ("VALKEY_TLS_CLIENT_KEY_FILE", "/tls/tls.key"),
+        ("VALKEY_TLS_CA_FILE", &pem().ca),
+        ("VALKEY_TLS_CLIENT_CERT_FILE", &pem().cert),
+        ("VALKEY_TLS_CLIENT_KEY_FILE", &pem().key),
         ("YADGAR_VALKEY_PASSWORD_FILE", p),
     ])
     .expect("valid");
     assert_eq!(
         c.watched_files(),
         vec![
-            Path::new("/tls/ca.crt"),
-            Path::new("/tls/tls.crt"),
-            Path::new("/tls/tls.key"),
+            Path::new(&pem().ca),
+            Path::new(&pem().cert),
+            Path::new(&pem().key),
             password.as_path(),
         ]
     );
@@ -362,19 +397,24 @@ fn tls_off_ignores_tls_files() {
 
 #[test]
 fn tls_values_are_trimmed_as_gateway() {
+    let (ca, cert, key) = (
+        format!(" {} ", pem().ca),
+        format!("{}\n", pem().cert),
+        format!("\t{}", pem().key),
+    );
     let c = valkey(&[
         ADDR,
         ("VALKEY_TLS_ENABLED", " 1\n"),
-        ("VALKEY_TLS_CA_FILE", " /tls/ca.crt "),
-        ("VALKEY_TLS_CLIENT_CERT_FILE", "/tls/tls.crt\n"),
-        ("VALKEY_TLS_CLIENT_KEY_FILE", "\t/tls/tls.key"),
+        ("VALKEY_TLS_CA_FILE", &ca),
+        ("VALKEY_TLS_CLIENT_CERT_FILE", &cert),
+        ("VALKEY_TLS_CLIENT_KEY_FILE", &key),
         ("VALKEY_TLS_DOMAIN", "  "),
     ])
     .expect("valid after trimming");
     let tls = c.tls().expect("tls on");
-    assert_eq!(tls.ca(), Path::new("/tls/ca.crt"));
-    assert_eq!(tls.client_certificate(), Some(Path::new("/tls/tls.crt")));
-    assert_eq!(tls.client_key(), Some(Path::new("/tls/tls.key")));
+    assert_eq!(tls.ca(), Path::new(&pem().ca));
+    assert_eq!(tls.client_certificate(), Some(Path::new(&pem().cert)));
+    assert_eq!(tls.client_key(), Some(Path::new(&pem().key)));
 
     // Whitespace only is unset: the CA is then missing, by name.
     let err = valkey(&[
@@ -394,10 +434,90 @@ fn empty_tls_domain_is_unset() {
         let c = valkey(&[
             ADDR,
             ("VALKEY_TLS_ENABLED", "1"),
-            ("VALKEY_TLS_CA_FILE", "/ca.pem"),
+            ("VALKEY_TLS_CA_FILE", &pem().ca),
             ("VALKEY_TLS_DOMAIN", value),
         ])
         .expect(value);
         assert!(c.tls().is_some());
     }
+}
+
+// ---- C3: the TLS files are read and checked at parse time ----
+
+fn tls_with(ca: &str, pair: Option<(&str, &str)>) -> Result<ValkeyConfig, String> {
+    let mut pairs = vec![
+        ADDR,
+        ("VALKEY_TLS_ENABLED", "1"),
+        ("VALKEY_TLS_CA_FILE", ca),
+    ];
+    if let Some((cert, key)) = pair {
+        pairs.push(("VALKEY_TLS_CLIENT_CERT_FILE", cert));
+        pairs.push(("VALKEY_TLS_CLIENT_KEY_FILE", key));
+    }
+    valkey(&pairs)
+}
+
+#[test]
+fn an_unreadable_tls_file_refuses_the_boot_naming_variable_and_path() {
+    let missing = "/nonexistent/c3/missing.pem";
+    let p = pem();
+    for (err, variable) in [
+        (tls_with(missing, None), "VALKEY_TLS_CA_FILE"),
+        (
+            tls_with(&p.ca, Some((missing, &p.key))),
+            "VALKEY_TLS_CLIENT_CERT_FILE",
+        ),
+        (
+            tls_with(&p.ca, Some((&p.cert, missing))),
+            "VALKEY_TLS_CLIENT_KEY_FILE",
+        ),
+    ] {
+        let err = err.expect_err(variable);
+        assert!(err.starts_with(variable), "{variable}: {err}");
+        assert!(err.contains(missing), "names the path: {err}");
+    }
+}
+
+#[test]
+fn a_client_certificate_file_with_no_certificate_is_refused() {
+    let empty = scratch("c3-empty-cert.pem", b"");
+    let empty = empty.to_str().expect("utf-8 path");
+    let err = tls_with(&pem().ca, Some((empty, &pem().key))).expect_err("no certificate");
+    assert!(err.starts_with("VALKEY_TLS_CLIENT_CERT_FILE"), "{err}");
+}
+
+#[test]
+fn a_key_file_with_no_private_key_is_refused_and_never_echoed() {
+    // A certificate where the key belongs: PEM, but no private key.
+    let err = tls_with(&pem().ca, Some((&pem().cert, &pem().cert))).expect_err("no key");
+    assert!(err.starts_with("VALKEY_TLS_CLIENT_KEY_FILE"), "{err}");
+    assert!(
+        !err.contains("BEGIN"),
+        "no file content in the error: {err}"
+    );
+}
+
+#[test]
+fn a_parsed_hop_never_prints_the_client_key() {
+    let c = tls_with(&pem().ca, Some((&pem().cert, &pem().key))).expect("valid");
+    let shown = format!("{c:?}");
+    assert!(!shown.contains("PRIVATE KEY"), "{shown}");
+}
+
+#[test]
+fn the_material_checks_are_public_over_plain_paths() {
+    let p = pem();
+    let pair = Some((Path::new(&p.cert), Path::new(&p.key)));
+    yadgar_cache::tls::check(Path::new(&p.ca), pair).expect("valid material");
+    let empty = scratch("c3-empty-ca.pem", b"");
+    let err = yadgar_cache::tls::check(&empty, None).expect_err("zero anchors");
+    assert_eq!(err.variable(), "VALKEY_TLS_CA_FILE");
+
+    let certificates = yadgar_cache::tls::certificates(Path::new(&p.ca), pair).expect("bytes");
+    assert_eq!(
+        certificates.root_cert.as_deref(),
+        Some(p.ca_bytes().as_slice())
+    );
+    let client = certificates.client_tls.expect("the leaf");
+    assert_eq!(client.client_key, std::fs::read(&p.key).expect("key"));
 }

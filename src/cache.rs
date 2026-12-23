@@ -150,9 +150,6 @@ impl Cache {
             return Ok(Self::disabled(ns));
         }
         let valkey = ValkeyConfig::from_lookup(lookup)?;
-        if valkey.tls().is_some() {
-            return Err(ConfigError::tls_unsupported());
-        }
         Ok(Self::new(ns, settings, valkey))
     }
 

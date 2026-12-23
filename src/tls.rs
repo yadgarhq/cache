@@ -1,0 +1,159 @@
+//! The TLS material of the Valkey hop: the CA bundle and the client leaf
+//! (B-V3, ADR-0852, ADR-0845).
+//!
+//! `redis` takes the CA and the leaf as BYTES and bakes them into the
+//! `Client` once (`Client::build_with_tls`), so the files are read once, at
+//! boot, in [`crate::ValkeyConfig::from_lookup`]. A renewed leaf reaches the
+//! process through the ADR-0523 restart, which is why
+//! [`crate::ValkeyConfig::watched_files`] names every file read here.
+//!
+//! **CHECKED AT BOOT, because `redis` does not check until the first dial,
+//! and one failure is silent there.** A CA file that holds no certificate is
+//! zero trust anchors and no error in `redis`: every handshake then fails as
+//! an unknown issuer, which reads as a broken cache, not as a deployment
+//! mistake. So an empty bundle refuses the boot by name (gateway
+//! `src/limit/transport.rs`).
+//!
+//! [`check`] and [`certificates`] take plain paths so that gateway can call
+//! them from its own `VALKEY_TLS_*` parse (plan stage C5), and the checks
+//! have one implementation in the estate. Errors name the `VALKEY_TLS_*`
+//! variable that holds the path, the names gateway uses for the same hop.
+
+use std::fmt;
+use std::path::Path;
+
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+use crate::config::ConfigError;
+
+pub(crate) const CA_FILE: &str = "VALKEY_TLS_CA_FILE";
+pub(crate) const CLIENT_CERT_FILE: &str = "VALKEY_TLS_CLIENT_CERT_FILE";
+pub(crate) const CLIENT_KEY_FILE: &str = "VALKEY_TLS_CLIENT_KEY_FILE";
+
+/// Refuses the boot unless `ca` holds at least one PEM certificate and, when
+/// `pair` is given, its certificate file holds a PEM certificate and its key
+/// file a PEM private key. The error names the variable and the path, never
+/// the content of a file.
+pub fn check(ca: &Path, pair: Option<(&Path, &Path)>) -> Result<(), ConfigError> {
+    Material::read(ca, pair).map(drop)
+}
+
+/// The CA bundle and, when `pair` is given, the client leaf, read as bytes
+/// for `redis::Client::build_with_tls`. No content check: call [`check`]
+/// first.
+pub fn certificates(
+    ca: &Path,
+    pair: Option<(&Path, &Path)>,
+) -> std::io::Result<redis::TlsCertificates> {
+    let client_tls = match pair {
+        Some((certificate, key)) => Some(redis::ClientTlsConfig {
+            client_cert: std::fs::read(certificate)?,
+            client_key: std::fs::read(key)?,
+        }),
+        None => None,
+    };
+    Ok(redis::TlsCertificates {
+        client_tls,
+        root_cert: Some(std::fs::read(ca)?),
+    })
+}
+
+/// The checked bytes, read once. `Debug` shows sizes only: the key is a
+/// secret.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Material {
+    ca: Vec<u8>,
+    client: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl fmt::Debug for Material {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Material")
+            .field("ca_bytes", &self.ca.len())
+            .field("client", &self.client.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Material {
+    /// Reads and checks every file once. See [`check`].
+    pub(crate) fn read(ca: &Path, pair: Option<(&Path, &Path)>) -> Result<Self, ConfigError> {
+        let ca_bytes = read(ca, CA_FILE)?;
+        if certificates_in(&ca_bytes, ca, CA_FILE)? == 0 {
+            return Err(refuse(
+                CA_FILE,
+                ca,
+                "holds no PEM certificate. That is zero trust anchors, so every handshake \
+                 with the cache would fail as an unknown issuer. Point it at the bundle \
+                 holding the authority that signed the cache's certificate",
+            ));
+        }
+        let client = match pair {
+            Some((certificate, key)) => {
+                let cert_bytes = read(certificate, CLIENT_CERT_FILE)?;
+                if certificates_in(&cert_bytes, certificate, CLIENT_CERT_FILE)? == 0 {
+                    return Err(refuse(
+                        CLIENT_CERT_FILE,
+                        certificate,
+                        "holds no PEM certificate, so there is no identity to present to \
+                         the cache",
+                    ));
+                }
+                let key_bytes = read(key, CLIENT_KEY_FILE)?;
+                PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
+                    refuse(
+                        CLIENT_KEY_FILE,
+                        key,
+                        &format!("holds no PEM private key: {e}"),
+                    )
+                })?;
+                Some((cert_bytes, key_bytes))
+            }
+            None => None,
+        };
+        Ok(Self {
+            ca: ca_bytes,
+            client,
+        })
+    }
+
+    /// The bytes as `redis` takes them.
+    pub(crate) fn certificates(&self) -> redis::TlsCertificates {
+        redis::TlsCertificates {
+            client_tls: self
+                .client
+                .as_ref()
+                .map(|(cert, key)| redis::ClientTlsConfig {
+                    client_cert: cert.clone(),
+                    client_key: key.clone(),
+                }),
+            root_cert: Some(self.ca.clone()),
+        }
+    }
+}
+
+fn refuse(variable: &str, path: &Path, why: &str) -> ConfigError {
+    ConfigError::new(variable, format!("names {}, which {why}", path.display()))
+}
+
+fn read(path: &Path, variable: &str) -> Result<Vec<u8>, ConfigError> {
+    std::fs::read(path).map_err(|e| {
+        refuse(
+            variable,
+            path,
+            &format!(
+                "cannot be read: {}. TLS to the cache was asked for, so this refuses to \
+                 start rather than dialling without it",
+                e.kind()
+            ),
+        )
+    })
+}
+
+fn certificates_in(bytes: &[u8], path: &Path, variable: &str) -> Result<usize, ConfigError> {
+    CertificateDer::pem_slice_iter(bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map(|certificates| certificates.len())
+        .map_err(|e| refuse(variable, path, &format!("is not valid PEM: {e}")))
+}
