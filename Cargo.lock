@@ -1428,6 +1428,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 name = "yadgar-cache"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.3.4",
  "metrics",
  "metrics-util",
  "rcgen",

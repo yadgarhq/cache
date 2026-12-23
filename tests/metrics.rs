@@ -90,3 +90,31 @@ async fn rank_counts_hits_misses_and_writes_per_result() {
     assert_eq!(recorded.samples(calls, "op", "get"), 2);
     assert_eq!(recorded.samples(calls, "op", "put"), 1);
 }
+
+/// An epoch value that is not a token is a fault, but Valkey answered: the
+/// `connected` gauge stays 1.
+#[tokio::test]
+async fn a_bad_epoch_value_leaves_connected_at_one() {
+    let _serial = SERIAL.lock().await;
+    let recorded = support::recorded();
+    let gauge = "yadgar_gaugeepoch_cache_connected";
+    let ns = support::ns("gaugeepoch");
+    let (vocab, epoch_key) = support::absent_epoch(&ns, "vocab").await;
+    let _: () = redis::AsyncCommands::set(&mut support::raw().await, &epoch_key, vec![7u8; 17])
+        .await
+        .expect("SET");
+    let cache = Cache::new(
+        ns.clone(),
+        support::settings(1_000, 64),
+        support::hop(&support::valkey()),
+    );
+    cache.ready().await;
+    recorded.gauge(gauge);
+    let k1 = support::key(&ns);
+
+    let (got, _) = cache
+        .get_many_at_epoch(&vocab, std::slice::from_ref(&k1), Bound::Timeout)
+        .await;
+    assert_eq!(got, vec![Lookup::Error]);
+    assert_eq!(recorded.gauge(gauge), Some(1.0), "Valkey was reached");
+}

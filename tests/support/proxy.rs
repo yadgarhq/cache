@@ -16,9 +16,15 @@ use tokio::task::JoinHandle;
 
 #[derive(Default)]
 struct State {
-    commands: Mutex<Vec<String>>,
+    commands: Mutex<Vec<Vec<String>>>,
     stalled: AtomicBool,
     accepted: AtomicUsize,
+    /// While set, a command of this name is held before it reaches Valkey.
+    hold: Mutex<Option<String>>,
+    /// `true` while held commands wait; `release` sets it `false`.
+    holding: tokio::sync::watch::Sender<bool>,
+    /// Commands caught by `hold` so far.
+    held: AtomicUsize,
 }
 
 pub struct Proxy {
@@ -61,6 +67,15 @@ impl Proxy {
 
     /// The names of every command sent through this proxy so far, upper case.
     pub fn commands(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .map(|mut c| c.swap_remove(0))
+            .collect()
+    }
+
+    /// Every command sent through this proxy so far: the name in upper case,
+    /// then each argument as sent (lossy UTF-8).
+    pub fn calls(&self) -> Vec<Vec<String>> {
         self.state
             .commands
             .lock()
@@ -71,6 +86,43 @@ impl Proxy {
     /// Connections accepted so far.
     pub fn accepted(&self) -> usize {
         self.state.accepted.load(Ordering::SeqCst)
+    }
+
+    /// From now on, the next command named `name` (upper case) is held
+    /// before it reaches Valkey, until [`Proxy::release`].
+    pub fn hold(&self, name: &str) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+        self.state.holding.send_replace(true);
+    }
+
+    /// Lets every held command through, and holds nothing more.
+    pub fn release(&self) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.state.holding.send_replace(false);
+    }
+
+    /// Commands caught by [`Proxy::hold`] so far.
+    pub fn held(&self) -> usize {
+        self.state.held.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `n` commands have been caught by [`Proxy::hold`].
+    pub async fn wait_held(&self, n: usize) {
+        for _ in 0..200 {
+            if self.held() >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("proxy: no held command after 1 s");
     }
 
     /// From now on, Valkey's replies are swallowed: every call stalls.
@@ -97,11 +149,21 @@ async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
         let mut buf = vec![0u8; 16 * 1024];
         while let Ok(n @ 1..) = client_read.read(&mut buf).await {
             let names = parser.feed(&buf[..n]);
+            let caught = {
+                let hold = up_state.hold.lock().unwrap_or_else(PoisonError::into_inner);
+                hold.as_ref()
+                    .is_some_and(|h| names.iter().any(|c| c.first() == Some(h)))
+            };
             up_state
                 .commands
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(names);
+            if caught {
+                let mut rx = up_state.holding.subscribe();
+                up_state.held.fetch_add(1, Ordering::SeqCst);
+                let _ = rx.wait_for(|holding| !*holding).await;
+            }
             if server_write.write_all(&buf[..n]).await.is_err() {
                 return;
             }
@@ -126,8 +188,8 @@ struct Parser {
 }
 
 impl Parser {
-    /// Adds bytes; returns the name of every command now complete.
-    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+    /// Adds bytes; returns every command now complete, name first.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<String>> {
         self.buf.extend_from_slice(bytes);
         let mut names = Vec::new();
         while let Some((used, name)) = command(&self.buf) {
@@ -148,20 +210,22 @@ fn line(buf: &[u8], at: usize, prefix: u8) -> Option<(usize, usize)> {
     Some((n, end + 2))
 }
 
-/// One complete command at the start of `buf`: its length and its name.
-fn command(buf: &[u8]) -> Option<(usize, String)> {
+/// One complete command at the start of `buf`: its length, and its name
+/// (upper case) followed by its arguments.
+fn command(buf: &[u8]) -> Option<(usize, Vec<String>)> {
     let (count, mut at) = line(buf, 0, b'*')?;
-    let mut name = String::new();
-    for i in 0..count {
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
         let (len, start) = line(buf, at, b'$')?;
         let end = start + len;
         if buf.len() < end + 2 {
             return None;
         }
-        if i == 0 {
-            name = String::from_utf8_lossy(&buf[start..end]).to_uppercase();
-        }
+        parts.push(String::from_utf8_lossy(&buf[start..end]).into_owned());
         at = end + 2;
     }
-    Some((at, name))
+    if let Some(name) = parts.first_mut() {
+        *name = name.to_uppercase();
+    }
+    Some((at, parts))
 }
