@@ -19,3 +19,39 @@ all = { level = "deny", priority = -1 }
 # (Decision 4). The version store already carries.
 sha2 = "0.11"
 thiserror = "2"
+
+# The client (C2). Gateway's version line, so the estate builds one `redis`.
+# Default features off; `tokio-comp` is the async client and
+# `connection-manager` the reconnecting multiplexed connection. NO TLS FEATURE
+# YET: the hop's TLS, the client leaf and the `rustls` crypto provider arrive
+# together in C3, so this release links no `rustls` at all. No `script`: the
+# library runs no Lua.
+redis = { version = "1.6", default-features = false, features = [
+  "tokio-comp",
+  "connection-manager",
+] }
+# The warm-up task, the per-call bounds and the ready signal.
+tokio = { version = "1", default-features = false, features = [
+  "rt",
+  "sync",
+  "time",
+] }
+# The metrics facade, as yadgar-telemetry publishes through it.
+metrics = "0.24"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+] }
+# A recorder to assert against (the metrics criteria).
+metrics-util = { version = "0.20", default-features = false, features = [
+  "debugging",
+] }
+# A capturing subscriber (the log criteria).
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+] }
