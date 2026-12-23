@@ -41,9 +41,8 @@ Its value is a random 16-byte token, never a counter (ADR-1800, ADR-1811).
 - If the epoch is absent and the mint fails, every key is `Miss` (the
   entries are absent) and no token is returned. The metrics count these
   keys as `result="error"`, not `miss`.
-- The `connected` gauge drops to 0 only for a fault on the hop. A stored
-  value that is not a token, or a failing random source, warns and leaves
-  the gauge as it was.
+- A stored value that is not a token, or a failing random source, warns
+  and leaves the `connected` gauge as it was (see "The connection").
 - `Cache::put_many_at(token, entries)` writes each entry with the token.
   Pass the token of the read made before you read the source. If a bump
   came in between, the entries land and read as `Stale`.
@@ -59,6 +58,31 @@ Metrics: `lookups_total{result="stale"}`, `epoch_bumps_total` and
 `epoch_bump_failures_total`. `call_seconds` takes one sample per Valkey
 command: an `MGET` is `op="get"` (with or without the epoch key), the mint
 is `op="epoch"`, and the bump is `op="bump"`.
+
+## The connection
+
+A call never dials. Only a background warm-up task does, for the life of
+the `Cache`: it retries every 5 s, every 60 s after a refused credential,
+and starts at most one dial per 5 s.
+
+- A call that sees the connection lost (an I/O error: dropped, reset)
+  answers `Error` at once and leaves the redial to the warm-up. Every call
+  after it answers `Error` at once until the warm-up reconnects.
+- A peer that stops answering without closing (half-open) is marked down
+  after 3 consecutive response timeouts, then redialled. The response
+  timeout is two thirds of `<P>_CACHE_TIMEOUT_MS`. Only it counts, never
+  the caller's bound: a caller bound shorter than two thirds of the timeout
+  never counts a stall. Calls are counted, not pauses: three calls in
+  flight during one server pause count three.
+- Any reply resets the count, error replies included (`WRONGTYPE`, `OOM`,
+  `NOAUTH`, `BUSY`, `MISCONF`, or a value the library cannot convert).
+- A connection that dies with no call on it is seen at the next call, not
+  before. `Cache::ready()` therefore means "holds a connection that has not
+  yet failed a call".
+- The `connected` gauge is 1 after a reply and 0 after a response timeout,
+  a lost connection or a failed dial. Only the connection's own outcomes set
+  it: a call's outer bound expiring, or a late outcome of a connection
+  already replaced, leaves it as it was.
 
 ## The Valkey hop
 

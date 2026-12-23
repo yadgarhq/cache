@@ -146,3 +146,122 @@ async fn a_reply_between_timeouts_resets_the_stall_count() {
     assert!(is_ready(&cache).await, "the connection was marked down");
     assert_eq!(proxy.accepted(), 1);
 }
+
+#[tokio::test]
+async fn an_error_reply_between_timeouts_resets_the_stall_count() {
+    let _serial = SERIAL.lock().await;
+    let recorded = support::recorded();
+    let gauge = "yadgar_reconnectwrongtype_cache_connected";
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = connected(&proxy, "reconnectwrongtype", 150).await;
+    let key = support::key(&support::ns("reconnectwrongtype"));
+
+    // STALL_LIMIT - 1 timeouts, a WRONGTYPE error reply (redis rates it
+    // `Extension`, not `Server`), then STALL_LIMIT - 1 more: the error
+    // reply is a reply, so the connection is kept.
+    for round in 0..2 {
+        proxy.hold("MGET");
+        for _ in 1..STALL_LIMIT {
+            assert_eq!(cache.get(&key, Bound::Timeout).await, Lookup::Error);
+        }
+        proxy.release();
+        if round == 0 {
+            // Let the held commands' late replies drain before the proxy
+            // answers the next one itself.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(recorded.gauge(gauge), Some(0.0), "a timeout sets 0");
+            proxy.refuse_next("MGET");
+            assert_eq!(cache.get(&key, Bound::Timeout).await, Lookup::Error);
+            assert_eq!(recorded.gauge(gauge), Some(1.0), "an error reply sets 1");
+        }
+    }
+    assert!(is_ready(&cache).await, "the connection was marked down");
+    assert_eq!(proxy.accepted(), 1);
+}
+
+/// Connects with a 900 ms timeout (a 600 ms response timeout), waits out the
+/// cadence so a redial after a loss starts at once, and makes the open
+/// connection half-open.
+async fn half_open_after_the_cadence(proxy: &Proxy, ns: &str) -> Cache {
+    let cache = connected(proxy, ns, 900).await;
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    proxy.half_open();
+    cache
+}
+
+#[tokio::test]
+async fn a_late_timeout_on_a_replaced_connection_leaves_the_new_one_up() {
+    let _serial = SERIAL.lock().await;
+    let recorded = support::recorded();
+    let gauge = "yadgar_reconnectlatestall_cache_connected";
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = half_open_after_the_cadence(&proxy, "reconnectlatestall").await;
+    let key = support::key(&support::ns("reconnectlatestall"));
+
+    // Three calls time out at 0.6 s and mark the connection down; the
+    // warm-up swaps in a new one at once. A fourth call, sent at 0.3 s on the
+    // old connection, times out at 0.9 s: late, on a replaced connection.
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cache.get(&key, Bound::Timeout).await
+    };
+    let (a, b, c, d) = tokio::join!(
+        cache.get(&key, Bound::Timeout),
+        cache.get(&key, Bound::Timeout),
+        cache.get(&key, Bound::Timeout),
+        late
+    );
+    assert_eq!([a, b, c, d], [const { Lookup::Error }; 4]);
+    assert_eq!(proxy.accepted(), 2, "one redial");
+    assert!(
+        is_ready(&cache).await,
+        "the late timeout marked the new one down"
+    );
+    assert_eq!(recorded.gauge(gauge), Some(1.0), "the late timeout set 0");
+
+    // The late timeout did not count on the new connection, and the new
+    // connection starts from zero: STALL_LIMIT - 1 timeouts keep it.
+    proxy.half_open();
+    for _ in 1..STALL_LIMIT {
+        assert_eq!(cache.get(&key, Bound::Timeout).await, Lookup::Error);
+    }
+    assert!(is_ready(&cache).await, "the new connection was marked down");
+    assert_eq!(proxy.accepted(), 2);
+}
+
+#[tokio::test]
+async fn a_late_loss_on_a_replaced_connection_leaves_the_new_one_up() {
+    let _serial = SERIAL.lock().await;
+    let recorded = support::recorded();
+    let gauge = "yadgar_reconnectlatelost_cache_connected";
+    let proxy = Proxy::start(&support::valkey()).await;
+    let cache = half_open_after_the_cadence(&proxy, "reconnectlatelost").await;
+    let key = support::key(&support::ns("reconnectlatelost"));
+
+    // As above, but at 0.75 s, after the swap, the old connection is cut, so
+    // the call in flight on it fails as a lost connection.
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cache.get(&key, Bound::Timeout).await
+    };
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(is_ready(&cache).await, "no swap before the cut");
+        proxy.cut_half_open();
+    };
+    let (a, b, c, d, ()) = tokio::join!(
+        cache.get(&key, Bound::Timeout),
+        cache.get(&key, Bound::Timeout),
+        cache.get(&key, Bound::Timeout),
+        late,
+        cut
+    );
+    assert_eq!([a, b, c, d], [const { Lookup::Error }; 4]);
+    assert_eq!(proxy.accepted(), 2, "one redial");
+    assert!(
+        is_ready(&cache).await,
+        "the late loss marked the new one down"
+    );
+    assert_eq!(recorded.gauge(gauge), Some(1.0), "the late loss set 0");
+    assert_eq!(cache.get(&key, Bound::Timeout).await, Lookup::Miss);
+}
