@@ -1,7 +1,11 @@
 //! A TCP proxy in front of the test Valkey. It relays bytes, counts the
 //! commands each connection sends (a streaming RESP parser, so a payload
 //! holding `*` or `$` is never miscounted), and can be switched to stop
-//! answering: from then on it swallows every reply Valkey sends.
+//! answering: from then on it swallows every reply Valkey sends. It can also
+//! be killed (every open connection is cut and new ones are closed at once,
+//! as an upstream that is gone) and revived, and switched half-open (the
+//! connections open now stop answering, as a peer lost without a reset,
+//! while new connections are relayed as usual).
 //!
 //! Round trips are counted here, per proxy, rather than read from the
 //! server's global state (`INFO commandstats`), which other tests share.
@@ -25,6 +29,12 @@ struct State {
     holding: tokio::sync::watch::Sender<bool>,
     /// Commands caught by `hold` so far.
     held: AtomicUsize,
+    /// While set, every new connection is closed at once.
+    killed: AtomicBool,
+    /// The relay tasks of the connections open now, for `kill`.
+    relays: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Connections numbered below this swallow every reply (`half_open`).
+    half_open_below: AtomicUsize,
 }
 
 pub struct Proxy {
@@ -53,8 +63,18 @@ impl Proxy {
         let shared = Arc::clone(&state);
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                shared.accepted.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(relay(client, upstream.clone(), Arc::clone(&shared)));
+                let index = shared.accepted.fetch_add(1, Ordering::SeqCst);
+                if shared.killed.load(Ordering::SeqCst) {
+                    drop(client);
+                    continue;
+                }
+                let task =
+                    tokio::spawn(relay(client, upstream.clone(), Arc::clone(&shared), index));
+                shared
+                    .relays
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(task.abort_handle());
             }
         });
         Self { addr, state, task }
@@ -129,6 +149,34 @@ impl Proxy {
     pub fn stall(&self) {
         self.state.stalled.store(true, Ordering::SeqCst);
     }
+
+    /// Cuts every open connection, and from now on closes each new one at
+    /// once: the upstream is gone. Dials still count in [`Proxy::accepted`].
+    pub fn kill(&self) {
+        self.state.killed.store(true, Ordering::SeqCst);
+        let relays = std::mem::take(
+            &mut *self
+                .state
+                .relays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for relay in relays {
+            relay.abort();
+        }
+    }
+
+    /// Undoes [`Proxy::kill`]: new connections are relayed again.
+    pub fn revive(&self) {
+        self.state.killed.store(false, Ordering::SeqCst);
+    }
+
+    /// The connections open now stop answering and are never closed, as a
+    /// peer lost without a reset. Connections made later answer as usual.
+    pub fn half_open(&self) {
+        let open = self.state.accepted.load(Ordering::SeqCst);
+        self.state.half_open_below.store(open, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Proxy {
@@ -137,7 +185,7 @@ impl Drop for Proxy {
     }
 }
 
-async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
+async fn relay(client: TcpStream, upstream: String, state: Arc<State>, index: usize) {
     let Ok(server) = TcpStream::connect(&upstream).await else {
         return;
     };
@@ -169,9 +217,14 @@ async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
             }
         }
     });
+    // Aborting this task drops `up`'s handle without stopping it; this guard
+    // stops it too, so `kill` closes both halves of the connection.
+    let _up = AbortOnDrop(up.abort_handle());
     let mut buf = vec![0u8; 16 * 1024];
     while let Ok(n @ 1..) = server_read.read(&mut buf).await {
-        if state.stalled.load(Ordering::SeqCst) {
+        if state.stalled.load(Ordering::SeqCst)
+            || index < state.half_open_below.load(Ordering::SeqCst)
+        {
             continue;
         }
         if client_write.write_all(&buf[..n]).await.is_err() {
@@ -179,6 +232,15 @@ async fn relay(client: TcpStream, upstream: String, state: Arc<State>) {
         }
     }
     up.abort();
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A streaming parser for the RESP arrays of bulk strings a client sends.

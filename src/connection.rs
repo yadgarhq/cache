@@ -2,14 +2,20 @@
 //! background warm-up, the fault classes and the warning cadence.
 //!
 //! A call never dials. Only the warm-up task does, so a cold or absent Valkey
-//! costs a caller nothing but misses, and boot never waits on it (D68).
+//! costs a caller nothing but misses, and boot never waits on it (D68). That
+//! holds after the first connect too (yaadgaar 1119): the connection is a
+//! plain `MultiplexedConnection` in a slot, never redis's `ConnectionManager`,
+//! which redials inline from the call that saw the loss. A call that sees the
+//! connection lost empties the slot and answers at once; the warm-up, which
+//! runs for the life of the `Cache`, makes the next one at its cadence.
 
 use std::sync::{Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::IntoConnectionInfo;
-use tokio::sync::{watch, OnceCell};
+use redis::aio::MultiplexedConnection;
+use redis::{AsyncConnectionConfig, IntoConnectionInfo};
+use tokio::sync::watch;
+use tokio::time::error::Elapsed;
 
 use crate::config::ValkeyConfig;
 use crate::metrics::Metrics;
@@ -24,6 +30,17 @@ const RETRY: Duration = Duration::from_secs(5); // ADR-0569-EXCEPTION(CC): ADR-0
 /// The warm-up's wait after Valkey refused the credential: a refusal ends
 /// when somebody fixes a Secret, not when the network heals (ADR-0893).
 const REFUSED_RETRY: Duration = Duration::from_secs(60); // ADR-0569-EXCEPTION(CC): ADR-0893's refused-credential redial interval; bounds no caller.
+
+/// Consecutive response timeouts on one connection that mark it down, so
+/// the warm-up redials it (yaadgaar 1119, N2). A peer lost without a reset
+/// (half-open) answers nothing and closes nothing, and redis reports a
+/// response timeout as recoverable, so without this count every call would
+/// pay the response timeout until kernel TCP gives up (about 15 min). Three,
+/// not one: a single slow reply on a healthy node must not cost a redial.
+/// Only redis's own response timeout counts, never the outer bound: a short
+/// caller bound can expire on a healthy connection. Any reply on the same
+/// connection, error replies included, resets the count.
+const STALL_LIMIT: u32 = 3; // ADR-0569-EXCEPTION(CC): a count of the library's own response timeouts, bounds no caller.
 
 /// At most one fault warning per `Cache` in this interval (K3, E3, L5).
 const WARN_INTERVAL: Duration = Duration::from_secs(60); // ADR-0569-EXCEPTION(CC): the warning cadence K3, E3 and L5 rule; bounds no caller.
@@ -128,13 +145,33 @@ fn retry_after(fault: CacheFault) -> Duration {
     }
 }
 
+/// The connection slot. Only the warm-up fills it; a call that sees the
+/// connection lost empties it. `generation` numbers each connection the
+/// warm-up makes, so a late outcome of an earlier connection never touches
+/// the current one.
+#[derive(Debug, Default)]
+struct Slot {
+    generation: u64,
+    conn: Option<MultiplexedConnection>,
+    /// Consecutive response timeouts on the current connection.
+    stalls: u32,
+}
+
+/// A connection taken from the slot, for one call. Hand its outcome back
+/// with [`Shared::outcome`].
+pub(crate) struct Link {
+    generation: u64,
+    pub(crate) conn: MultiplexedConnection,
+}
+
 /// The state one `Cache` shares with its warm-up and its write tasks.
 #[derive(Debug)]
 pub(crate) struct Shared {
     ns: String,
     pub(crate) metrics: Metrics,
     client: Result<redis::Client, CacheFault>,
-    conn: OnceCell<ConnectionManager>,
+    slot: Mutex<Slot>,
+    /// `true` while the slot holds a connection.
     ready: watch::Sender<bool>,
     response_timeout: Duration,
     last_warning: Mutex<Option<Instant>>,
@@ -149,7 +186,7 @@ impl Shared {
             ns: ns.to_owned(),
             metrics: Metrics::new(ns),
             client: client(valkey),
-            conn: OnceCell::new(),
+            slot: Mutex::new(Slot::default()),
             ready: watch::Sender::new(false),
             // Two thirds of the caller's budget, so a command fault comes back
             // as its own class and the outer timeout reports only a real stall
@@ -164,21 +201,92 @@ impl Shared {
         &self.ns
     }
 
-    /// The connection, once the warm-up has made it.
-    pub(crate) fn conn(&self) -> Option<ConnectionManager> {
-        self.conn.get().cloned()
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Resolves once the warm-up has connected.
+    /// The connection, while the warm-up's latest one is held. Never dials:
+    /// `None` is [`CacheFault::NotConnected`].
+    pub(crate) fn link(&self) -> Result<Link, CacheFault> {
+        let slot = self.slot();
+        slot.conn
+            .clone()
+            .map(|conn| Link {
+                generation: slot.generation,
+                conn,
+            })
+            .ok_or(CacheFault::NotConnected)
+    }
+
+    /// Resolves while a connection is held: at once when it is, else when
+    /// the warm-up next connects.
     pub(crate) async fn ready(&self) {
         let mut rx = self.ready.subscribe();
         // The sender lives in `self`, so the channel cannot close under us.
         let _ = rx.wait_for(|connected| *connected).await;
     }
 
-    /// Records a call that reached Valkey.
-    pub(crate) fn reached(&self) {
-        self.metrics.connected(true);
+    /// A bounded command's outcome on `link`, as a fault class. Every call
+    /// that took a link hands its reply here, so this is the one place that
+    /// keeps the slot true:
+    /// - a reply (an error reply too) sets the `connected` gauge to 1 and
+    ///   clears the stall count;
+    /// - an error redis rates unrecoverable (the connection dropped, a
+    ///   protocol error) marks the connection down;
+    /// - [`STALL_LIMIT`] consecutive response timeouts mark it down too.
+    ///
+    /// An outcome of an earlier connection changes nothing. The caller
+    /// still reports a fault with [`Shared::fault`].
+    pub(crate) fn outcome<T>(
+        &self,
+        link: &Link,
+        reply: Result<redis::RedisResult<T>, Elapsed>,
+    ) -> Result<T, CacheFault> {
+        let e = match reply {
+            Ok(Ok(value)) => {
+                self.answered(link);
+                return Ok(value);
+            }
+            Ok(Err(e)) => e,
+            // The outer bound: the caller's budget, not the connection's
+            // health, so it does not count as a stall.
+            Err(_) => return Err(CacheFault::Timeout),
+        };
+        if e.is_unrecoverable_error() {
+            self.mark_down(link);
+        } else if e.is_timeout() {
+            let mut slot = self.slot();
+            if slot.generation == link.generation && slot.conn.is_some() {
+                slot.stalls += 1;
+                if slot.stalls >= STALL_LIMIT {
+                    drop(slot);
+                    self.mark_down(link);
+                }
+            }
+        } else if matches!(e.kind(), redis::ErrorKind::Server(_)) {
+            self.answered(link);
+        }
+        Err(classify(&e))
+    }
+
+    /// Valkey answered on `link`.
+    fn answered(&self, link: &Link) {
+        let mut slot = self.slot();
+        if slot.generation == link.generation && slot.conn.is_some() {
+            slot.stalls = 0;
+            self.metrics.connected(true);
+        }
+    }
+
+    /// Empties the slot if it still holds `link`'s connection, and wakes the
+    /// warm-up. Calls answer `NotConnected` from now until the next connect;
+    /// calls already sent on the connection finish on their own.
+    fn mark_down(&self, link: &Link) {
+        let mut slot = self.slot();
+        if slot.generation == link.generation && slot.conn.take().is_some() {
+            self.metrics.connected(false);
+            self.ready.send_replace(false);
+        }
     }
 
     /// Records a fault: the gauge drops to 0, and the fault is warned of
@@ -218,19 +326,21 @@ impl Shared {
         }
     }
 
-    /// One connect attempt.
+    /// One connect attempt. A plain multiplexed connection: it never
+    /// redials, so nothing but the warm-up does.
     async fn connect(&self) -> Result<(), CacheFault> {
         let client = self.client.as_ref().map_err(|fault| *fault)?;
-        let config = ConnectionManagerConfig::new()
+        let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_BUDGET))
-            .set_response_timeout(Some(self.response_timeout))
-            .set_number_of_retries(0); // ADR-0569-EXCEPTION(CC): no internal backoff; the warm-up owns the retry.
-        let manager = client
-            .get_connection_manager_with_config(config)
+            .set_response_timeout(Some(self.response_timeout));
+        let conn = client
+            .get_multiplexed_async_connection_with_config(&config)
             .await
             .map_err(|e| classify(&e))?;
-        // Only the warm-up sets the cell, so it is empty here.
-        let _ = self.conn.set(manager);
+        let mut slot = self.slot();
+        slot.generation += 1;
+        slot.conn = Some(conn);
+        slot.stalls = 0;
         self.metrics.connected(true);
         self.ready.send_replace(true);
         Ok(())
@@ -272,21 +382,37 @@ fn client(valkey: &ValkeyConfig) -> Result<redis::Client, CacheFault> {
     .map_err(|e| classify(&e))
 }
 
-/// The background warm-up: dials until connected, every [`RETRY`], or every
-/// [`REFUSED_RETRY`] after a credential refusal. Holds the state weakly, so
-/// a dropped `Cache` ends it (the `Cache` also aborts it on drop).
+/// The background warm-up, for the life of the `Cache`: dials until
+/// connected, then waits until a call marks the connection down, then dials
+/// again. The only code that dials. A failed attempt waits [`RETRY`], or
+/// [`REFUSED_RETRY`] after a credential refusal, before the next (ADR-0893);
+/// a redial after a loss starts no sooner than [`RETRY`] after the attempt
+/// that made the lost connection, so at most one dial starts per [`RETRY`].
+/// Holds the state weakly, so a dropped `Cache` ends it (the `Cache` also
+/// aborts it on drop).
 pub(crate) async fn warm(shared: Weak<Shared>) {
+    let mut next = tokio::time::Instant::now();
     loop {
+        tokio::time::sleep_until(next).await;
         let Some(state) = shared.upgrade() else {
             return;
         };
-        let fault = match state.connect().await {
-            Ok(()) => return,
-            Err(fault) => fault,
-        };
-        state.fault("connect", fault);
-        drop(state);
-        tokio::time::sleep(retry_after(fault)).await;
+        let started = tokio::time::Instant::now();
+        match state.connect().await {
+            Ok(()) => {
+                next = started + RETRY;
+                let mut down = state.ready.subscribe();
+                drop(state);
+                // Err: the state, and with it the sender, is gone.
+                if down.wait_for(|connected| !*connected).await.is_err() {
+                    return;
+                }
+            }
+            Err(fault) => {
+                state.fault("connect", fault);
+                next = tokio::time::Instant::now() + retry_after(fault);
+            }
+        }
     }
 }
 
