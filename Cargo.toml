@@ -55,7 +55,7 @@ tokio = { version = "1", default-features = false, features = [
   "time",
 ] }
 # The metrics facade, as yadgar-telemetry publishes through it.
-metrics = "0.24"
+metrics = "0.25"
 tracing = "0.1"
 
 [dev-dependencies]
@@ -66,7 +66,7 @@ tokio = { version = "1", features = [
   "rt-multi-thread",
 ] }
 # A recorder to assert against (the metrics criteria).
-metrics-util = { version = "0.20", default-features = false, features = [
+metrics-util = { version = "0.21", default-features = false, features = [
   "debugging",
 ] }
 # The TLS suite's authority and leaves, minted per run: a fixture key in the
