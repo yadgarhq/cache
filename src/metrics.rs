@@ -1,4 +1,4 @@
-//! The cache metrics, `yadgar_<ns>_cache_*`, through the `metrics` 0.24
+//! The cache metrics, `yadgar_<ns>_cache_*`, through the `metrics` 0.25
 //! facade. Every name is built from the namespace, so each series belongs to
 //! one module, and every label value is one of a fixed set: no key, key part
 //! or payload ever reaches a label.
