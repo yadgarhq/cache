@@ -2,7 +2,7 @@
 name = "yadgar-cache"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "The D19 cache library: keys, budgets, epochs and metrics over the shared Valkey."
 repository = "https://github.com/yadgarhq/cache"
