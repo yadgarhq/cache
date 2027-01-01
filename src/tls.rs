@@ -18,6 +18,9 @@
 //! them from its own `VALKEY_TLS_*` parse (plan stage C5), and the checks
 //! have one implementation in the estate. Errors name the `VALKEY_TLS_*`
 //! variable that holds the path, the names gateway uses for the same hop.
+//! Such a caller names the same files in its watch set with
+//! [`watched_files`], which the ADR-0523 gate knows as the `yadgar_cache::tls`
+//! read set (yaadgaar 274).
 
 use std::fmt;
 use std::path::Path;
@@ -47,6 +50,20 @@ pub fn certificates(
     pair: Option<(&Path, &Path)>,
 ) -> std::io::Result<redis::TlsCertificates> {
     Material::read_with(ca, pair, |path, _| std::fs::read(path)).map(|m| m.certificates())
+}
+
+/// Every file [`check`] and [`certificates`] read for the same arguments, in
+/// order: the CA, then the client certificate and key when `pair` is given.
+/// A caller that passes its own paths adds each to its ADR-0523 watch set with
+/// `yadgar_lifecycle::rotate::Inputs::also`, as with
+/// [`crate::ValkeyConfig::watched_files`].
+pub fn watched_files<'a>(ca: &'a Path, pair: Option<(&'a Path, &'a Path)>) -> Vec<&'a Path> {
+    let mut files = vec![ca];
+    if let Some((certificate, key)) = pair {
+        files.push(certificate);
+        files.push(key);
+    }
+    files
 }
 
 /// The checked bytes, read once. `Debug` shows sizes only: the key is a
@@ -193,4 +210,46 @@ fn certificates_in(
     CertificateDer::pem_slice_iter(bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| refuse(variable, path, &format!("is not valid PEM: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Every path `Material::read_with` reads, in order, for `ca` and `pair`.
+    fn read_paths<'a>(ca: &'a Path, pair: Option<(&'a Path, &'a Path)>) -> Vec<&'a Path> {
+        let seen = RefCell::new(Vec::new());
+        let _ = Material::read_with(ca, pair, |path, _| {
+            seen.borrow_mut().push(path.to_path_buf());
+            Ok::<_, ()>(Vec::new())
+        });
+        let seen = seen.into_inner();
+        let all = [Some(ca), pair.map(|p| p.0), pair.map(|p| p.1)];
+        seen.iter()
+            .map(|p| {
+                all.iter()
+                    .flatten()
+                    .copied()
+                    .find(|candidate| *candidate == p.as_path())
+                    .expect("read_with read a path it was not given")
+            })
+            .collect()
+    }
+
+    /// THE ACCESSOR IS THE READ SET (yaadgaar 274, ADR-0523). A path the byte
+    /// read opens and `watched_files` omits is a boot read no watcher sees.
+    #[test]
+    fn watched_files_names_every_file_the_read_opens_in_order() {
+        let ca = Path::new("/run/valkey/ca.crt");
+        let cert = Path::new("/run/valkey/tls.crt");
+        let key = Path::new("/run/valkey/tls.key");
+        assert_eq!(watched_files(ca, None), read_paths(ca, None));
+        assert_eq!(watched_files(ca, None), vec![ca]);
+        assert_eq!(
+            watched_files(ca, Some((cert, key))),
+            read_paths(ca, Some((cert, key)))
+        );
+        assert_eq!(watched_files(ca, Some((cert, key))), vec![ca, cert, key]);
+    }
 }
